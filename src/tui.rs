@@ -19,14 +19,15 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 
 use crate::control::{self, Engine, Journal, Pending};
 use crate::ledger::Snapshot;
-use crate::view;
+use crate::theme::{Theme, ThemeName, Tone};
+use crate::view::{self, Toned};
 
 /// Плоскости реестра. Порядок = порядок клавиш 1..5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,9 @@ pub struct App {
     /// Первый видимый индекс строки данных — окно прокрутки.
     pub viewport: usize,
     pub status: String,
+    /// Тон строки статуса: «отказ» и «БОЕВОЙ РЕЖИМ» обязаны выглядеть иначе, чем
+    /// «обновлено», и решение о этом тоне принимается там, где текст рождается.
+    pub status_tone: Tone,
     /// Сколько записей показывать в объёмных плоскостях.
     pub limit: usize,
     /// Drill-down по выделенной строке (`i`/Enter).
@@ -81,12 +85,17 @@ pub struct App {
     /// По умолчанию — боевой режим выключен: клавиша `c` сначала только показывает,
     /// что бы произошло. `d` переключает.
     pub dry_run: bool,
+    pub theme: Theme,
     pub engine: Engine,
     pub journal: Journal,
 }
 
 impl App {
     pub fn new(snap: Snapshot) -> Self {
+        Self::with_theme(snap, Theme::edge())
+    }
+
+    pub fn with_theme(snap: Snapshot, theme: Theme) -> Self {
         let engine = Engine::new(&snap);
         App {
             snap,
@@ -94,17 +103,36 @@ impl App {
             sel: 0,
             viewport: 0,
             status: String::new(),
+            status_tone: Tone::Text,
             limit: 60,
             detail: false,
             pending: None,
             dry_run: true,
+            theme,
             engine,
             journal: Journal::default(),
         }
     }
 
+    /// Единственный способ сказать что-нибудь пользователю: текст и его тон
+    /// разводятся вместе, чтобы «отказ» не мог приехать нейтральным цветом.
+    pub fn say(&mut self, text: impl Into<String>, tone: Tone) {
+        self.status = text.into();
+        self.status_tone = tone;
+    }
+
+    /// `t` — переключение темы на лету, как `/theme` в конфиге: имена замкнуты,
+    /// неизвестного имени не существует, а значит и «сломанной темы» не бывает.
+    pub fn cycle_theme(&mut self) -> ThemeName {
+        let all = ThemeName::all();
+        let i = all.iter().position(|n| *n == self.theme.name).unwrap_or(0);
+        let next = all[(i + 1) % all.len()];
+        self.theme = Theme::of(next);
+        next
+    }
+
     /// Drill-down: что известно про выделенную строку.
-    pub fn detail_lines(&self) -> Vec<String> {
+    pub fn detail_lines(&self) -> Vec<Toned> {
         match self.plane {
             Plane::Balance => view::balance_detail(&self.snap, self.sel),
             Plane::Processes => view::process_detail(&self.snap, self.sel),
@@ -118,31 +146,36 @@ impl App {
     /// прошлой — значит перерисовывать нечего; не совпала — рисуем новый кадр.
     ///
     /// Размер терминала входит в подпись: после ресайза обязан выйти новый кадр, даже
-    /// если данные не шевельнулись. Подпись строится по тем же данным, что и экран,
-    /// поэтому равные подписи обязаны давать равный экран — иначе «пропустить кадр»
-    /// означало бы «потерять кадр» (см. `test_signature_agrees_with_the_rendered_screen`).
+    /// если данные не шевельнулись. Тема — тоже: смена палитры меняет каждый пиксель,
+    /// оставив текстовую сетку прежней. Подпись строится по тем же данным, что и
+    /// экран, поэтому равные подписи обязаны давать равный экран — иначе «пропустить
+    /// кадр» означало бы «потерять кадр» (`test_signature_agrees_with_the_rendered_screen`).
     pub fn frame_sig(&self, w: u16, h: u16) -> String {
         use std::fmt::Write;
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}",
+            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}\u{1}{}",
             self.plane.title(),
             self.sel,
             self.viewport,
             if self.dry_run { "dry" } else { "live" },
             if self.detail { "detail" } else { "" },
+            self.theme.name,
         );
         for line in view::summary_lines(&self.snap) {
-            let _ = writeln!(s, "{line}");
+            let _ = writeln!(s, "{line}\u{2}{:?}", line.tone);
         }
         let g = self.grid();
         for line in row_lines(&g, (w as usize).saturating_sub(2)) {
             let _ = writeln!(s, "{line}");
         }
+        for tone in row_tones(&g) {
+            let _ = write!(s, "\u{2}{tone:?}");
+        }
         if self.detail {
             for line in self.detail_lines() {
-                let _ = writeln!(s, "{line}");
+                let _ = writeln!(s, "{line}\u{2}{:?}", line.tone);
             }
         }
         let pending = match &self.pending {
@@ -150,7 +183,11 @@ impl App {
             Some(Pending::Staged(a)) => format!("взведено: {a:?}"),
             Some(Pending::Armed(a)) => format!("готово: {a:?}"),
         };
-        let _ = write!(s, "\u{1}{}\u{1}{pending}", self.status);
+        let _ = write!(
+            s,
+            "\u{1}{}\u{1}{:?}\u{1}{pending}",
+            self.status, self.status_tone
+        );
         s
     }
 
@@ -160,7 +197,10 @@ impl App {
         // Права и отсчёт RAM относятся к моменту действия: пересобираем движок.
         self.engine = Engine::new(&self.snap);
         self.clamp_sel(self.grid().len());
-        self.status = format!("обновлено: {} процессов", self.snap.owners.processes.len());
+        self.say(
+            format!("обновлено: {} процессов", self.snap.owners.processes.len()),
+            Tone::Ok,
+        );
         Ok(())
     }
 
@@ -172,7 +212,9 @@ impl App {
         };
         self.pending = None;
         let out = self.engine.run(&action, self.dry_run);
+        let tone = outcome_tone(&out);
         self.status = out.to_string();
+        self.status_tone = tone;
         self.journal.push(out);
         if !self.dry_run {
             let _ = self.refresh();
@@ -270,16 +312,16 @@ impl App {
             KeyCode::Char('d') => {
                 self.dry_run = !self.dry_run;
                 self.pending = None;
-                self.status = if self.dry_run {
-                    "dry-run: ничего не исполняется".into()
+                if self.dry_run {
+                    self.say("dry-run: ничего не исполняется", Tone::Muted);
                 } else {
-                    "БОЕВОЙ РЕЖИМ".into()
-                };
+                    self.say("БОЕВОЙ РЕЖИМ", Tone::Danger);
+                }
                 false
             }
             KeyCode::Char('u') => {
                 self.pending = None;
-                self.status = "действие снято".into();
+                self.say("действие снято", Tone::Muted);
                 false
             }
             // `c` — единственная разрушающая клавиша: staged → armed → исполняется в цикле.
@@ -294,6 +336,10 @@ impl App {
                 self.status = match &self.pending {
                     Some(p) => p.prompt(self.dry_run),
                     None => "для этой строки действий нет".into(),
+                };
+                self.status_tone = match &self.pending {
+                    Some(p) => pending_tone(Some(p), self.dry_run),
+                    None => Tone::Warn,
                 };
                 false
             }
@@ -321,6 +367,16 @@ impl App {
                     Some(p) => p.prompt(self.dry_run),
                     None => "на этой плоскости такой ступени нет".into(),
                 };
+                self.status_tone = match &self.pending {
+                    Some(p) => pending_tone(Some(p), self.dry_run),
+                    None => Tone::Warn,
+                };
+                false
+            }
+            // `t` — палитра: только вид, никаких данных и никаких прав.
+            KeyCode::Char('t') => {
+                let name = self.cycle_theme();
+                self.say(format!("тема: {name}"), Tone::Muted);
                 false
             }
             // `z` — откат последнего обратимого шага этого запуска (стоп, freeze,
@@ -328,13 +384,15 @@ impl App {
             KeyCode::Char('z') => {
                 match self.engine.undo(self.dry_run) {
                     Some(o) => {
+                        let tone = outcome_tone(&o);
                         self.status = o.to_string();
+                        self.status_tone = tone;
                         self.journal.push(o);
                         if !self.dry_run {
                             let _ = self.refresh();
                         }
                     }
-                    None => self.status = "откатывать нечего: обратимых шагов не было".into(),
+                    None => self.say("откатывать нечего: обратимых шагов не было", Tone::Muted),
                 }
                 false
             }
@@ -346,7 +404,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if let Err(e) = self.refresh() {
-                    self.status = format!("ошибка обновления: {e}");
+                    self.say(format!("ошибка обновления: {e}"), Tone::Bad);
                 }
                 false
             }
@@ -401,7 +459,7 @@ fn total_width(widths: &[usize]) -> usize {
 pub fn row_lines(g: &view::Grid, width: usize) -> Vec<String> {
     let ncols = g.header.len().max(1);
     let mut widths = vec![0usize; ncols];
-    for row in std::iter::once(&g.header).chain(g.rows.iter()) {
+    for row in std::iter::once(&g.header).chain(g.rows.iter().map(|r| &r.cells)) {
         for (i, cell) in row.iter().enumerate().take(ncols) {
             widths[i] = widths[i].max(cell.chars().count());
         }
@@ -427,13 +485,50 @@ pub fn row_lines(g: &view::Grid, width: usize) -> Vec<String> {
     out.push(line_of(&g.header, &widths));
     out.push(rule);
     for row in &g.rows {
-        out.push(line_of(row, &widths));
+        out.push(line_of(&row.cells, &widths));
     }
     out
 }
 
+/// Тоны строк ровно в том же порядке, что выдаёт `row_lines`: шапка, линейка,
+/// данные. Разъехаться они не имеют права — иначе цвет поедет не на свою строку
+/// (проверяется `test_row_lines_and_tones_stay_aligned`).
+pub fn row_tones(g: &view::Grid) -> Vec<Tone> {
+    let mut v = Vec::with_capacity(g.rows.len() + 2);
+    v.push(Tone::Header);
+    v.push(Tone::Muted);
+    v.extend(g.tones());
+    v
+}
+
+/// Чем подсветить подтверждение: удар, готовый сорваться, не имеет права выглядеть
+/// так же спокойно, как «посмотреть, что бы было».
+fn pending_tone(p: Option<&Pending>, dry_run: bool) -> Tone {
+    match p {
+        Some(Pending::Armed(_)) => Tone::Danger,
+        Some(Pending::Staged(_)) if !dry_run => Tone::Danger,
+        Some(Pending::Staged(_)) => Tone::Warn,
+        None => Tone::Muted,
+    }
+}
+
+/// Результат действия. Признак отказа один на весь проект — `detail` начинается с
+/// «отказ:» (тот же признак читает `main`), и держим мы его в одном месте, а не
+/// рассыпаем `starts_with` по интерфейсу.
+fn outcome_tone(o: &control::Outcome) -> Tone {
+    if o.detail.starts_with("отказ") {
+        Tone::Bad
+    } else if o.dry_run {
+        Tone::Warn
+    } else {
+        Tone::Ok
+    }
+}
+
 fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    // Тема — Copy: держим локальную копию, чтобы не одалживать `app` на весь кадр.
+    let th = app.theme;
     let summary_text = view::summary_lines(&app.snap);
     // Шапка теперь больше трёх строк (запас до OOM + оговорки): фиксируем её по
     // содержимому, иначе таблицы срежут ровно те строки, где написано «КРИТИЧЕСКИ».
@@ -449,15 +544,22 @@ fn draw(f: &mut Frame, app: &mut App) {
     let summary = Paragraph::new(
         summary_text
             .into_iter()
-            .map(|s| Line::from(vec![Span::raw(s)]))
+            .map(|l| Line::from(vec![Span::styled(l.text.clone(), th.style(l.tone))]))
             .collect::<Vec<Line>>(),
     )
-    .block(Block::default().borders(Borders::ALL).title(" реестр RAM "));
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" реестр RAM ")
+            .border_style(th.border_style())
+            .title_style(th.title_style()),
+    );
     f.render_widget(summary, top);
 
     let g = app.grid();
     let rows_total = g.len();
     app.clamp_sel(rows_total);
+    let tones = row_tones(&g);
 
     // Drill-down справа: без него строка «1234 chrome 4.2 GiB» ничего не объясняет.
     let (table, detail_area) = if app.detail {
@@ -480,34 +582,38 @@ fn draw(f: &mut Frame, app: &mut App) {
             app.viewport = app.sel;
         }
     }
+    // Тон берём по индексу строки кадра, а не по содержимому: цвет обязан ехать со
+    // своей строкой, даже когда две строки выглядят одинаково.
+    let tone_at = |idx: usize| tones.get(idx).copied().unwrap_or(Tone::Text);
     let mut visible: Vec<Line> = lines
         .iter()
         .take(2)
-        .map(|s| {
-            Line::from(vec![Span::styled(
-                s.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
-            )])
-        })
+        .enumerate()
+        .map(|(idx, s)| Line::from(vec![Span::styled(s.clone(), th.style(tone_at(idx)))]))
         .collect();
-    visible.extend(
-        lines
-            .iter()
-            .skip(2 + app.viewport)
-            .take(rows_h)
-            .enumerate()
-            .map(|(i, s)| {
-                let style = if app.viewport + i == app.sel {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                Line::from(vec![Span::styled(s.clone(), style)])
-            }),
-    );
+    for (off, s) in lines.iter().skip(2 + app.viewport).enumerate() {
+        if visible.len() >= rows_h + 2 {
+            break;
+        }
+        // Смещение от начала окна → абсолютный индекс строки: тон ищет выделение по
+        // нему, иначе метка съедет на соседнюю строку после прокрутки.
+        let tone = tone_at(2 + app.viewport + off);
+        let style = if off == app.sel {
+            th.selected(tone)
+        } else {
+            th.style(tone)
+        };
+        visible.push(Line::from(vec![Span::styled(s.clone(), style)]));
+    }
     let title = format!(" {} · {} строк ", app.plane.title(), rows_total);
     f.render_widget(
-        Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(title)),
+        Paragraph::new(visible).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(th.border_style())
+                .title_style(th.title_style()),
+        ),
         table,
     );
 
@@ -515,39 +621,56 @@ fn draw(f: &mut Frame, app: &mut App) {
         let body: Vec<Line> = app
             .detail_lines()
             .into_iter()
-            .map(|s| Line::from(vec![Span::raw(s)]))
+            .map(|l| Line::from(vec![Span::styled(l.text.clone(), th.style(l.tone))]))
             .collect();
         f.render_widget(
             Paragraph::new(body).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" подробности "),
+                    .title(" подробности ")
+                    .border_style(th.border_style())
+                    .title_style(th.title_style()),
             ),
             area,
         );
     }
 
+    let muted = Style::default().fg(th.muted);
     let mut spans: Vec<Span> = Vec::new();
     for (i, p) in Plane::ALL.iter().enumerate() {
         let style = if *p == app.plane {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
             Style::default()
+                .fg(th.header)
+                .add_modifier(th.header_modifier)
+        } else {
+            muted
         };
         spans.push(Span::styled(format!(" {} {} ", i + 1, p.title()), style));
-        spans.push(Span::raw(" "));
+        spans.push(Span::styled(" ", muted));
     }
-    spans.push(Span::raw(format!(
-        "· i подробности · c {} · {}/{} · {}",
+    spans.push(Span::styled("· i подробности · c ", muted));
+    spans.push(Span::styled(
         if app.dry_run {
             "(dry-run)"
         } else {
             "БОЕВОЙ"
         },
-        app.sel + 1,
-        rows_total,
-        app.status
-    )));
+        th.style(if app.dry_run {
+            Tone::Muted
+        } else {
+            Tone::Danger
+        }),
+    ));
+    spans.push(Span::styled(" · t ", muted));
+    spans.push(Span::styled(
+        th.name.to_string(),
+        Style::default().fg(th.title),
+    ));
+    spans.push(Span::styled(
+        format!(" · {}/{} · ", app.sel + 1, rows_total),
+        muted,
+    ));
+    spans.push(Span::styled(app.status.clone(), th.style(app.status_tone)));
     f.render_widget(Line::from(spans), tabs);
 }
 
@@ -587,8 +710,8 @@ fn backoff(skips: u32) -> Duration {
 /// экрана изменилась. Таймер остался, но он обновляет данные, а не терминал, и на
 /// тихой машине растягивается до `REFRESH_MAX`. `event::poll` возвращается на первой
 /// же клавише, поэтому отзывчивость от длинного ожидания не страдает.
-pub fn run() -> Result<()> {
-    let mut app = App::new(crate::ledger::snapshot()?);
+pub fn run(theme: Theme) -> Result<()> {
+    let mut app = App::with_theme(crate::ledger::snapshot()?, theme);
     let mut term = setup()?;
     let mut last_sig = String::new();
     let mut skips = 0u32;
@@ -643,6 +766,7 @@ mod tests {
     use super::*;
     use crate::view::fixture::snapshot;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
 
     fn app() -> App {
         App::new(snapshot())
@@ -762,7 +886,7 @@ mod tests {
     #[test]
     fn test_row_lines_truncates_the_widest_column_first() {
         let mut g = view::Grid::new(&["a", "note"]);
-        g.push(vec!["pid-1234".into(), "y".repeat(200)]);
+        g.push(vec!["pid-1234".into(), "y".repeat(200)], Tone::Text);
         let lines = row_lines(&g, 30);
         assert!(
             lines[2].starts_with("pid-1234"),
@@ -973,5 +1097,205 @@ mod tests {
             let text = screen(&mut app(), w, h);
             assert!(!text.is_empty(), "на {w}×{h} обязан быть хотя бы кадр");
         }
+    }
+
+    /// Кадр вместе с краской: построчно текст и цвет передней плоскости каждой
+    /// клетки. Смотреть в `symbol()` и не смотреть в `fg` — та ошибка, из-за которой
+    /// в xmpp-tui цвета «держались на ревью», а светлая тема выдавала белое по белому.
+    fn painted(app: &mut App, w: u16, h: u16) -> Vec<(String, Vec<Color>)> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let frame = term.draw(|f| draw(f, app)).unwrap();
+        let cells = frame.buffer.content();
+        (0..h as usize)
+            .map(|y| {
+                let row = &cells[y * w as usize..(y + 1) * w as usize];
+                (
+                    row.iter().map(|c| c.symbol()).collect::<String>(),
+                    row.iter().map(|c| c.fg).collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    }
+
+    /// Цвет первого символа первого вхождения `needle`. Индекс — в символах, а не в
+    /// байтах: кириллица иначе сдвигает цвет на пару клеток вбок.
+    fn color_of(rows: &[(String, Vec<Color>)], needle: &str) -> Color {
+        let (text, fgs) = rows
+            .iter()
+            .find(|(t, _)| t.contains(needle))
+            .unwrap_or_else(|| panic!("нет строки {needle:?} на экране"));
+        let at = text.find(needle).unwrap();
+        let idx = text[..at].chars().count();
+        fgs[idx]
+    }
+
+    /// Цвет — часть кадра, а не приложение к нему: строка обязана приезжать на
+    /// экран выкрашенной, иначе вся система тонов существует для галочки.
+    #[test]
+    fn test_tones_reach_the_screen_as_colors() {
+        let th = Theme::edge();
+        let rows = painted(&mut app(), 110, 30);
+        assert_eq!(
+            color_of(&rows, "НЕ УЧТЕНО"),
+            th.unaccounted,
+            "дыра в учёте обязана быть цвета дыры"
+        );
+        assert_eq!(
+            color_of(&rows, "MemTotal"),
+            th.text,
+            "обычная строка — обычный цвет"
+        );
+        assert_ne!(
+            color_of(&rows, "НЕ УЧТЕНО"),
+            color_of(&rows, "MemTotal"),
+            "остаток не имеет права выглядеть рядовой строкой"
+        );
+
+        let mut a = app();
+        a.set_plane(Plane::Cgroup);
+        let rows = painted(&mut a, 110, 30);
+        assert_eq!(
+            color_of(&rows, "СЛЕПАЯ ЗОНА"),
+            th.blind,
+            "слепая зона обязана отличаться и от нуля, и от остатка"
+        );
+        assert_ne!(color_of(&rows, "СЛЕПАЯ ЗОНА"), th.ok);
+        assert_ne!(color_of(&rows, "СЛЕПАЯ ЗОНА"), th.unaccounted);
+    }
+
+    /// Светлая тема существует ровно ради одного: текст обязан остаться читаемым.
+    #[test]
+    fn test_the_light_theme_does_not_paint_white_on_white() {
+        let th = Theme::light();
+        let rows = painted(&mut App::with_theme(snapshot(), th), 110, 30);
+        assert_eq!(color_of(&rows, "MemTotal"), th.text);
+        assert_eq!(th.text, Color::Black, "на светлом фоне нужен тёмный текст");
+        assert_eq!(color_of(&rows, "НЕ УЧТЕНО"), th.unaccounted);
+        let mut dark = app();
+        dark.theme = Theme::dark();
+        assert_ne!(
+            color_of(&painted(&mut dark, 110, 30), "MemTotal"),
+            color_of(&rows, "MemTotal"),
+            "темы обязаны различаться на экране, а не только в конфиге"
+        );
+    }
+
+    /// Смена темы меняет каждый пиксель и ни одного символа: подпись кадра обязана
+    /// это заметить, иначе оптимизация «рисуем по изменению» съест перекраску.
+    #[test]
+    fn test_switching_theme_repaints_the_screen() {
+        let mut a = app();
+        let sig = a.frame_sig(110, 30);
+        let text = screen(&mut a, 110, 30);
+        let before = painted(&mut a, 110, 30);
+
+        assert!(
+            !a.on_key(KeyCode::Char('t'), KeyModifiers::NONE),
+            "`t` не имеет права выходить из TUI"
+        );
+        assert_eq!(a.theme.name, ThemeName::Dark);
+        assert_ne!(sig, a.frame_sig(110, 30), "тема в составе подписи кадра");
+        assert_ne!(
+            before.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+            painted(&mut a, 110, 30)
+                .iter()
+                .map(|r| r.1.clone())
+                .collect::<Vec<_>>(),
+            "экран обязан перекраситься"
+        );
+        assert!(
+            a.status.contains("dark"),
+            "переключение подписано: {}",
+            a.status
+        );
+
+        // Три темы по кругу — возврат в исходную, текст за это время не двигался.
+        a.on_key(KeyCode::Char('t'), KeyModifiers::NONE);
+        a.on_key(KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(a.theme.name, ThemeName::Edge);
+        a.status.clear();
+        assert_eq!(
+            text,
+            screen(&mut a, 110, 30),
+            "цвета не имеют права менять текст"
+        );
+    }
+
+    /// Строки сетки и их тона едут одним поездом: разъехались — и цвет сел не на
+    /// свою строку, а это ровно то, чего не должно быть в честном интерфейсе.
+    #[test]
+    fn test_row_lines_and_tones_stay_aligned() {
+        let g = view::cgroup_grid(&snapshot(), 60);
+        let lines = row_lines(&g, 80);
+        let tones = row_tones(&g);
+        assert_eq!(lines.len(), tones.len(), "строки и тона по counts");
+        assert_eq!(tones[0], Tone::Header);
+        assert_eq!(tones[1], Tone::Muted, "линейка — служебная");
+        assert_eq!(&tones[2..], g.tones().as_slice(), "данные едут без сдвига");
+    }
+
+    /// Статусная строка красится по смыслу события, а не одним цветом: отказ и
+    /// «всё хорошо» не должны выглядеть одинаково.
+    #[test]
+    fn test_status_and_confirmation_tones_follow_the_event() {
+        let out = |dry: bool, detail: &str| control::Outcome {
+            action: "stop 4242".into(),
+            step: "SIGSTOP",
+            dry_run: dry,
+            detail: detail.into(),
+            released_kb: 0,
+        };
+        assert_eq!(
+            outcome_tone(&out(true, "ok")),
+            Tone::Warn,
+            "dry-run — предупреждение"
+        );
+        assert_eq!(outcome_tone(&out(false, "ok")), Tone::Ok);
+        assert_eq!(
+            outcome_tone(&out(false, "отказ: EPERM")),
+            Tone::Bad,
+            "отказ обязан быть плохим цветом"
+        );
+
+        let armed = Pending::Armed(control::Action::Kill { pid: 4242 });
+        let staged = Pending::Staged(control::Action::Kill { pid: 4242 });
+        assert_eq!(pending_tone(Some(&armed), true), Tone::Danger);
+        assert_eq!(pending_tone(Some(&staged), true), Tone::Warn);
+        assert_eq!(pending_tone(Some(&staged), false), Tone::Danger);
+        assert_eq!(pending_tone(None, true), Tone::Muted);
+
+        let mut a = app();
+        assert!(a.dry_run, "по умолчанию мы в сухом ходе");
+        a.on_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(
+            a.status_tone,
+            Tone::Danger,
+            "боевой режим не бывает спокойным"
+        );
+        a.on_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(a.status_tone, Tone::Muted);
+    }
+
+    /// Прокрутка обязана довести выбранную строку до экрана: выделение строки,
+    /// которой в окне нет, — это не выделение, а обещание.
+    #[test]
+    fn test_selection_stays_visible_after_scrolling() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        let rows = a.grid().len();
+        a.jump_sel(true, rows);
+        assert!(
+            a.viewport > 0,
+            "список обязан быть длиннее экрана, иначе проверка пуста"
+        );
+        let g = a.grid();
+        let want = row_lines(&g, 108)[2 + a.sel].clone();
+        assert!(!want.is_empty(), "выбранная строка пуста");
+        let text = screen(&mut a, 110, 14);
+        assert!(
+            text.contains(want.trim_end()),
+            "выбранная строка «{want}» не доехала до экрана (окно {})",
+            a.viewport
+        );
     }
 }

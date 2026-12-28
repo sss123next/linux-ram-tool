@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use clap::Parser;
 use linux_ram_tool::control::{Action, Engine, Journal};
+use linux_ram_tool::theme::{Theme, ThemeName};
 
 /// Формат `--act`: `вид:цель[:число]`.
 const ACT_HELP: &str = "kill|term|stop|cont|pageout:<pid> | reap:<pid> | shm:<shmid> | \
@@ -23,6 +24,16 @@ struct Cli {
     /// Дописать журнал действий в JSONL
     #[arg(long, value_name = "ФАЙЛ")]
     journal: Option<PathBuf>,
+    /// Палитра TUI: edge | dark | light (переключается на `t`).
+    #[arg(long, value_name = "ТЕМА", default_value = "edge", value_parser = parse_theme)]
+    theme: ThemeName,
+}
+
+/// Неизвестное имя темы — ошибка запуска, а не «возьмём edge молча»: пользователь,
+/// опечатавшийся в флаге, обязан увидеть, что получил не то, что просил.
+fn parse_theme(s: &str) -> Result<ThemeName, String> {
+    s.parse::<ThemeName>()
+        .map_err(|_| format!("ждём одно из: {}", ThemeName::list()))
 }
 
 /// Разбор `--act`. Формат намеренно плоский: действие должно читаться в истории shell.
@@ -105,7 +116,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    linux_ram_tool::tui::run()?;
+    linux_ram_tool::tui::run(Theme::of(cli.theme))?;
     Ok(())
 }
 
@@ -207,5 +218,19 @@ mod tests {
         );
         assert!(parse_action("high:/x:notanumber").is_err());
         assert!(parse_action("reclaim:/x").is_err());
+    }
+
+    /// Неизвестная тема — ошибка запуска, а не молчаливое «возьмём edge»: иначе
+    /// опечатка в флаге выглядит как то, что пользователь просил.
+    #[test]
+    fn test_theme_flag_is_case_forgiving_but_not_made_up() {
+        assert_eq!(parse_theme("edge").unwrap(), ThemeName::Edge);
+        assert_eq!(parse_theme("LIGHT").unwrap(), ThemeName::Light);
+        assert_eq!(parse_theme(" dark ").unwrap(), ThemeName::Dark);
+        let err = parse_theme("monokai").unwrap_err();
+        assert!(
+            err.contains("edge") && err.contains("dark") && err.contains("light"),
+            "сообщение обязано перечислять существующие темы: {err}"
+        );
     }
 }

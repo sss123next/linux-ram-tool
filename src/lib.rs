@@ -1,5 +1,6 @@
 pub mod control;
 pub mod ledger;
+pub mod theme;
 pub mod tui;
 pub mod view;
 
