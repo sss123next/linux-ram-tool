@@ -37,8 +37,13 @@
         devShells.default = pkgs.mkShell {
           inherit nativeBuildInputs;
           buildInputs = shellInputs;
-          # /home смонтирован noexec — target только на tmpfs
+          # Единственный disk-backed rw-маунт здесь (/home/sss/git) примонтирован
+          # noexec, а `/` и `/home/sss` — tmpfs. Выбор не наш: target обязан жить
+          # в tmpfs, а значит каждый гигабайт кэша вычитается из RAM. Отсюда
+          # debuginfo=0: DWARF — самая толстая часть target, тестам он не нужен.
           CARGO_TARGET_DIR = "/tmp/linux-ram-tool-target";
+          CARGO_PROFILE_DEV_DEBUG = "0";
+          CARGO_PROFILE_TEST_DEBUG = "0";
           shellHook = ''
             echo "❄️  linux-ram-tool devShell"
             echo "   Rust:  $(rustc --version)"

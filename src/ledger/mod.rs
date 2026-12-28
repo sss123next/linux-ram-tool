@@ -11,6 +11,7 @@ pub mod cgroup;
 pub mod kernel;
 pub mod meminfo;
 pub mod processes;
+pub mod psi;
 pub mod tmpfs;
 
 use serde::Serialize;
@@ -21,7 +22,12 @@ pub struct Snapshot {
     /// Пересекающиеся срезы: для справки, никогда не складываются с балансом.
     pub slices: Vec<kernel::Component>,
     pub owners: Owners,
+    /// cgroup процессов, недоступные нашему cgroup namespace: память в балансе есть,
+    /// а адресата у неё нет. Пусто — только когда слепых зон действительно нет.
+    pub blind_spots: Vec<cgroup::BlindSpot>,
     pub availability: Availability,
+    /// Давление памяти; `None` — PSI выключен, и это не «нулевое давление».
+    pub memory_pressure: Option<psi::Pressure>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,6 +35,9 @@ pub struct Balance {
     pub mem_total_kb: u64,
     pub mem_free_kb: u64,
     pub used_kb: u64,
+    /// `MemAvailable` — оценка ядра про «можно ли забрать», а не измерение.
+    /// В баланс не входит: это производная величина, а не слагаемое.
+    pub mem_available_kb: Option<u64>,
     pub components: Vec<kernel::Component>,
     /// Сумма измеренных слагаемых.
     pub modelled_kb: u64,
@@ -53,7 +62,7 @@ pub struct Owners {
 }
 
 /// Возможности определяются пробой, а не `euid`: под root cgroup может быть read-only.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct Availability {
     pub cgroup_fs_writable: bool,
     pub cgroup_kill: bool,
@@ -62,6 +71,23 @@ pub struct Availability {
     pub slabinfo_readable: bool,
     pub vmallocinfo_readable: bool,
     pub euid_root: bool,
+}
+
+impl Availability {
+    /// Права как результат пробы, а не `euid`: `root` + read-only cgroup — реальная
+    /// конфигурация контейнера, и тесты обязаны уметь её выразить.
+    #[cfg(test)]
+    pub fn probe(euid_root: bool, cgroup_rw: bool) -> Self {
+        Availability {
+            cgroup_fs_writable: cgroup_rw,
+            cgroup_kill: cgroup_rw,
+            memory_reclaim: cgroup_rw,
+            sysvipc_readable: true,
+            slabinfo_readable: true,
+            vmallocinfo_readable: true,
+            euid_root,
+        }
+    }
 }
 
 /// Флаг `ro` у mount-опций cgroup2 из текста `/proc/mounts`.
@@ -133,6 +159,7 @@ pub fn measure(mi: &meminfo::MemInfo) -> Balance {
         mem_total_kb,
         mem_free_kb,
         used_kb,
+        mem_available_kb: mi.get("MemAvailable"),
         components,
         missing_fields,
         shmem_kb: mi.get("Shmem"),
@@ -184,14 +211,29 @@ fn measure_tmpfs(mountpoint: &str) -> tmpfs::TmpfsMount {
     }
 }
 
+/// cgroup процессов, которых мы не видим в своём дереве. PSS берём как оценку:
+/// измерить такой cgroup нечем, но назвать его обязаны — иначе «без потерь» врёт.
+fn cgroup_blind_spots(owners: &Owners) -> Vec<cgroup::BlindSpot> {
+    let procs: Vec<(&str, u64)> = owners
+        .processes
+        .iter()
+        .map(|p| (p.cgroup.as_str(), p.pss_kb))
+        .collect();
+    cgroup::blind_spots(&owners.cgroups, &procs)
+}
+
 pub fn snapshot() -> anyhow::Result<Snapshot> {
     let mi = meminfo::read()?;
     let mounts = std::fs::read_to_string("/proc/mounts")?;
+    let owners = collect_owners(&mounts);
+    let blind_spots = cgroup_blind_spots(&owners);
     Ok(Snapshot {
         balance: measure(&mi),
         slices: kernel::slices(&mi),
-        owners: collect_owners(&mounts),
+        owners,
+        blind_spots,
         availability: probe_availability(&mounts),
+        memory_pressure: psi::read_memory(),
     })
 }
 
@@ -267,5 +309,37 @@ mod tests {
             o.cgroups.iter().any(|c| c.current_kb > 0),
             "cgroup-плоскость пуста — namespaces не учтены"
         );
+    }
+
+    /// Слепые зоны обязана порождать сама реальность, а не наша фантазия.
+    #[test]
+    fn test_live_snapshot_blind_spots_are_truly_unmeasurable() {
+        let s = snapshot().unwrap();
+        assert!(
+            !s.blind_spots.iter().any(|b| b.path == "/"),
+            "корень иерархии измерим — называть его слепой зоной нельзя"
+        );
+        for b in &s.blind_spots {
+            let full = cgroup::parse_proc_cgroup(&b.path).mount_point();
+            assert!(
+                b.deleted || !std::path::Path::new(&full).is_dir(),
+                "{b:?} измерим — называть его слепой зоной нельзя"
+            );
+            assert!(b.processes > 0 && !b.path.is_empty(), "{b:?}");
+        }
+        // Потерять процесс с удалённым cgroup — значит соврать про «без потерь».
+        let ghosts = s
+            .owners
+            .processes
+            .iter()
+            .filter(|p| p.cgroup.ends_with(" (deleted)"))
+            .count();
+        let listed: usize = s
+            .blind_spots
+            .iter()
+            .filter(|b| b.deleted)
+            .map(|b| b.processes)
+            .sum();
+        assert_eq!(ghosts, listed, "учёт удалённых cgroup неполон");
     }
 }

@@ -1,12 +1,731 @@
-//! TUI: дерево «группа → приложение → процесс», drill-down, live-обновление.
-// TODO (этап 5): ratatui + crossterm, TestBackend-золотые тесты.
+//! TUI: слои реестра, drill-down и live-обновление.
+//!
+//! Разделение намеренное: арифметика — в `ledger`, текст — в `view`, здесь только
+//! раскладка, клавиши и терминал. `App` и `row_lines` — чистые, поэтому проверяются
+//! тестами без TTY, а отрисовка — на `TestBackend`.
+//!
+//! Слои (плоскости) не дублируют друг друга: `баланс` отвечает «сколько»,
+//! `процессы`/`cgroup`/`tmpfs` — «кто», `возможности` — «что вообще доступно этому
+//! запуску» (root ≠ все возможности: cgroup может быть смонтирован read-only).
 
-pub fn run() -> anyhow::Result<()> {
-    unimplemented!("TUI — этап 5 плана")
+use std::io::{self, Stdout};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::{Frame, Terminal};
+
+use crate::control::{self, Engine, Journal, Pending};
+use crate::ledger::Snapshot;
+use crate::view;
+
+/// Плоскости реестра. Порядок = порядок клавиш 1..5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plane {
+    Balance,
+    Processes,
+    Cgroup,
+    Shmem,
+    Caps,
+}
+
+impl Plane {
+    pub const ALL: [Plane; 5] = [
+        Plane::Balance,
+        Plane::Processes,
+        Plane::Cgroup,
+        Plane::Shmem,
+        Plane::Caps,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Plane::Balance => "баланс",
+            Plane::Processes => "процессы",
+            Plane::Cgroup => "cgroup/namespaces",
+            Plane::Shmem => "tmpfs+shm",
+            Plane::Caps => "возможности",
+        }
+    }
+
+    fn shifted(self, delta: isize) -> Plane {
+        let n = Self::ALL.len() as isize;
+        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0) as isize;
+        Self::ALL[(((i + delta) % n) + n) as usize % Self::ALL.len()]
+    }
+}
+
+pub struct App {
+    pub snap: Snapshot,
+    pub plane: Plane,
+    /// Индекс строки данных (без шапки и линейки).
+    pub sel: usize,
+    /// Первый видимый индекс строки данных — окно прокрутки.
+    pub viewport: usize,
+    pub status: String,
+    /// Сколько записей показывать в объёмных плоскостях.
+    pub limit: usize,
+    /// Drill-down по выделенной строке (`i`/Enter).
+    pub detail: bool,
+    /// Двухшаговое подтверждение: Staged → Armed → исполнено.
+    pub pending: Option<Pending>,
+    /// По умолчанию — боевой режим выключен: клавиша `c` сначала только показывает,
+    /// что бы произошло. `d` переключает.
+    pub dry_run: bool,
+    pub engine: Engine,
+    pub journal: Journal,
+}
+
+impl App {
+    pub fn new(snap: Snapshot) -> Self {
+        let engine = Engine::new(&snap);
+        App {
+            snap,
+            plane: Plane::Balance,
+            sel: 0,
+            viewport: 0,
+            status: String::new(),
+            limit: 60,
+            detail: false,
+            pending: None,
+            dry_run: true,
+            engine,
+            journal: Journal::default(),
+        }
+    }
+
+    /// Drill-down: что известно про выделенную строку.
+    pub fn detail_lines(&self) -> Vec<String> {
+        match self.plane {
+            Plane::Balance => view::balance_detail(&self.snap, self.sel),
+            Plane::Processes => view::process_detail(&self.snap, self.sel),
+            Plane::Cgroup => view::cgroup_detail(&self.snap, self.sel),
+            Plane::Shmem => view::shmem_detail(&self.snap, self.sel),
+            Plane::Caps => view::cap_detail(&self.snap, self.sel),
+        }
+    }
+
+    /// Живой снимок: `/proc` + обход cgroup-дерева. Дорого, поэтому по таймеру.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.snap = crate::ledger::snapshot()?;
+        // Права и отсчёт RAM относятся к моменту действия: пересобираем движок.
+        self.engine = Engine::new(&self.snap);
+        self.clamp_sel(self.grid().len());
+        self.status = format!("обновлено: {} процессов", self.snap.owners.processes.len());
+        Ok(())
+    }
+
+    /// Исполнить взведённое действие и сразу обновить снимок: эффект нужно видеть,
+    /// а не предполагать. Журнал пишется и на dry-run — «что я мог натворить».
+    pub fn fire(&mut self) {
+        let Some(Pending::Armed(action)) = self.pending.clone() else {
+            return;
+        };
+        self.pending = None;
+        let out = self.engine.run(&action, self.dry_run);
+        self.status = out.to_string();
+        self.journal.push(out);
+        if !self.dry_run {
+            let _ = self.refresh();
+        }
+    }
+
+    pub fn grid(&self) -> view::Grid {
+        match self.plane {
+            Plane::Balance => view::balance_grid(&self.snap),
+            Plane::Processes => view::process_grid(&self.snap, self.limit),
+            Plane::Cgroup => view::cgroup_grid(&self.snap, self.limit),
+            Plane::Shmem => view::shmem_grid(&self.snap),
+            Plane::Caps => view::cap_grid(&self.snap),
+        }
+    }
+
+    /// `sel` обязан оставаться в данных: после обновления набор мог уменьшиться.
+    pub fn clamp_sel(&mut self, rows: usize) {
+        if rows == 0 {
+            self.sel = 0;
+            self.viewport = 0;
+            return;
+        }
+        self.sel = self.sel.min(rows - 1);
+    }
+
+    pub fn move_sel(&mut self, delta: isize, rows: usize) {
+        // Сместелись — цель подтверждения больше не та: снимаем.
+        self.pending = None;
+        self.clamp_sel(rows);
+        self.sel = if delta < 0 {
+            self.sel.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.sel
+                .saturating_add(delta as usize)
+                .min(rows.saturating_sub(1))
+        };
+    }
+
+    pub fn jump_sel(&mut self, to_end: bool, rows: usize) {
+        self.pending = None;
+        self.clamp_sel(rows);
+        self.sel = if to_end { rows.saturating_sub(1) } else { 0 };
+        self.viewport = if to_end { self.sel } else { 0 };
+    }
+
+    pub fn set_plane(&mut self, plane: Plane) {
+        self.pending = None;
+        self.plane = plane;
+        self.sel = 0;
+        self.viewport = 0;
+    }
+
+    pub fn cycle_plane(&mut self, backwards: bool) {
+        let p = self.plane.shifted(if backwards { -1 } else { 1 });
+        self.set_plane(p);
+    }
+
+    /// `true` — выход.
+    pub fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
+            return true;
+        }
+        let rows = self.grid().len();
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => true,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.move_sel(1, rows);
+                false
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.move_sel(-1, rows);
+                false
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.jump_sel(false, rows);
+                false
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.jump_sel(true, rows);
+                false
+            }
+            KeyCode::Tab => {
+                self.cycle_plane(false);
+                false
+            }
+            KeyCode::BackTab => {
+                self.cycle_plane(true);
+                false
+            }
+            KeyCode::Char('i') | KeyCode::Enter => {
+                self.detail = !self.detail;
+                false
+            }
+            KeyCode::Char('d') => {
+                self.dry_run = !self.dry_run;
+                self.pending = None;
+                self.status = if self.dry_run {
+                    "dry-run: ничего не исполняется".into()
+                } else {
+                    "БОЕВОЙ РЕЖИМ".into()
+                };
+                false
+            }
+            KeyCode::Char('u') => {
+                self.pending = None;
+                self.status = "действие снято".into();
+                false
+            }
+            // `c` — единственная разрушающая клавиша: staged → armed → исполняется в цикле.
+            KeyCode::Char('c') => {
+                self.pending = match self.pending.take() {
+                    None => {
+                        control::target_for(&self.snap, self.plane, self.sel).map(Pending::Staged)
+                    }
+                    Some(Pending::Staged(a)) => Some(Pending::Armed(a)),
+                    Some(p @ Pending::Armed(_)) => Some(p),
+                };
+                self.status = match &self.pending {
+                    Some(p) => p.prompt(self.dry_run),
+                    None => "для этой строки действий нет".into(),
+                };
+                false
+            }
+            KeyCode::Char(c @ '1'..='5') => {
+                if let Some(&p) = Plane::ALL.get(c as usize - '1' as usize) {
+                    self.set_plane(p);
+                }
+                false
+            }
+            KeyCode::Char('r') => {
+                if let Err(e) = self.refresh() {
+                    self.status = format!("ошибка обновления: {e}");
+                }
+                false
+            }
+            _ => {
+                // Любая посторонняя клавиша снимает подтверждение: взведённое действие
+                // не должно пережить случайное нажатие.
+                self.pending = None;
+                false
+            }
+        }
+    }
+}
+
+/// Обрезка/дополнение ячейки до ширины в символах (не байтах — иначе кириллица рвёт сетку).
+fn fit(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let n = s.chars().count();
+    if n <= width {
+        let mut t = s.to_string();
+        t.push_str(&" ".repeat(width - n));
+        t
+    } else {
+        let cut: String = s.chars().take(width - 1).collect();
+        format!("{cut}…")
+    }
+}
+
+fn line_of(cells: &[String], widths: &[usize]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(widths.len());
+    for (i, width) in widths.iter().enumerate() {
+        let raw = cells.get(i).map(String::as_str).unwrap_or("");
+        let cell = fit(raw, *width);
+        // Хвост строки не растягиваем отступами — иначе мусорный «хвост» лезет в терминал.
+        parts.push(if i + 1 == widths.len() {
+            cell.trim_end().to_string()
+        } else {
+            cell
+        });
+    }
+    parts.join("  ").trim_end().to_string()
+}
+
+const COL_MIN: usize = 4;
+
+fn total_width(widths: &[usize]) -> usize {
+    widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1)
+}
+
+/// Сетка → готовые строки: шапка, линейка, данные. Колонки выровнены, всё влезает в `width`.
+pub fn row_lines(g: &view::Grid, width: usize) -> Vec<String> {
+    let ncols = g.header.len().max(1);
+    let mut widths = vec![0usize; ncols];
+    for row in std::iter::once(&g.header).chain(g.rows.iter()) {
+        for (i, cell) in row.iter().enumerate().take(ncols) {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    // Если не влезает — режем самую широкую колонку: она и есть главный ворд.
+    // Вариант «урезать только последнюю» ломался на длинном первом столбце (cgroup-пути).
+    while total_width(&widths) > width {
+        let Some((i, w)) = widths.iter().enumerate().max_by_key(|(_, w)| **w) else {
+            break;
+        };
+        let w = *w;
+        if w <= COL_MIN {
+            break; // дальше резать нечего: оставляем переполнение, а не кашу из одной буквы
+        }
+        let excess = total_width(&widths) - width;
+        widths[i] = (w - excess).max(COL_MIN);
+    }
+
+    let rule = "─".repeat(total_width(&widths).min(width));
+    let mut out = Vec::with_capacity(g.rows.len() + 2);
+    out.push(line_of(&g.header, &widths));
+    out.push(rule);
+    for row in &g.rows {
+        out.push(line_of(row, &widths));
+    }
+    out
+}
+
+fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    let [top, table, tabs] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let summary = Paragraph::new(
+        view::summary_lines(&app.snap)
+            .into_iter()
+            .map(|s| Line::from(vec![Span::raw(s)]))
+            .collect::<Vec<Line>>(),
+    )
+    .block(Block::default().borders(Borders::ALL).title(" реестр RAM "));
+    f.render_widget(summary, top);
+
+    let g = app.grid();
+    let rows_total = g.len();
+    app.clamp_sel(rows_total);
+
+    // Drill-down справа: без него строка «1234 chrome 4.2 GiB» ничего не объясняет.
+    let (table, detail_area) = if app.detail {
+        let [a, b] = Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .areas(table);
+        (a, Some(b))
+    } else {
+        (table, None)
+    };
+
+    let lines = row_lines(&g, usize::from(table.width.saturating_sub(2)));
+    let body_h = table.height.saturating_sub(2) as usize;
+    // Шапка липкая: 2 строки (шапка + линейка) всегда на месте, прокручиваем только данные.
+    let rows_h = body_h.saturating_sub(2);
+    if rows_h > 0 {
+        if app.sel >= app.viewport + rows_h {
+            app.viewport = app.sel + 1 - rows_h;
+        }
+        if app.sel < app.viewport {
+            app.viewport = app.sel;
+        }
+    }
+    let mut visible: Vec<Line> = lines
+        .iter()
+        .take(2)
+        .map(|s| {
+            Line::from(vec![Span::styled(
+                s.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )])
+        })
+        .collect();
+    visible.extend(
+        lines
+            .iter()
+            .skip(2 + app.viewport)
+            .take(rows_h)
+            .enumerate()
+            .map(|(i, s)| {
+                let style = if app.viewport + i == app.sel {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                Line::from(vec![Span::styled(s.clone(), style)])
+            }),
+    );
+    let title = format!(" {} · {} строк ", app.plane.title(), rows_total);
+    f.render_widget(
+        Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(title)),
+        table,
+    );
+
+    if let Some(area) = detail_area {
+        let body: Vec<Line> = app
+            .detail_lines()
+            .into_iter()
+            .map(|s| Line::from(vec![Span::raw(s)]))
+            .collect();
+        f.render_widget(
+            Paragraph::new(body).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" подробности "),
+            ),
+            area,
+        );
+    }
+
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, p) in Plane::ALL.iter().enumerate() {
+        let style = if *p == app.plane {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(format!(" {} {} ", i + 1, p.title()), style));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::raw(format!(
+        "· i подробности · c {} · {}/{} · {}",
+        if app.dry_run {
+            "(dry-run)"
+        } else {
+            "БОЕВОЙ"
+        },
+        app.sel + 1,
+        rows_total,
+        app.status
+    )));
+    f.render_widget(Line::from(spans), tabs);
+}
+
+fn setup() -> Result<Terminal<CrosstermBackend<Stdout>>> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    Ok(Terminal::new(CrosstermBackend::new(stdout))?)
+}
+
+fn teardown(term: &mut Terminal<CrosstermBackend<Stdout>>) {
+    let _ = term.show_cursor();
+    let _ = disable_raw_mode();
+    let _ = execute!(term.backend_mut(), LeaveAlternateScreen);
+}
+
+fn draw_frame(term: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
+    term.draw(|f| draw(f, app))?;
+    Ok(())
+}
+
+/// Живой цикл: опрос событий 250 мс, автообновление раз в 2 с.
+pub fn run() -> Result<()> {
+    let mut app = App::new(crate::ledger::snapshot()?);
+    let mut term = setup()?;
+    let mut last = Instant::now();
+    let result = loop {
+        if let Err(e) = draw_frame(&mut term, &mut app) {
+            break Err(e.into());
+        }
+        if event::poll(Duration::from_millis(250))? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    if app.on_key(k.code, k.modifiers) {
+                        break Ok(());
+                    }
+                    // Взведённое действие исполняется здесь, а не в обработчике клавиш:
+                    // обработчик обязан оставаться чистой функцией от снапшота.
+                    if matches!(app.pending, Some(Pending::Armed(_))) {
+                        app.fire();
+                    }
+                }
+                Event::Resize(_, _) => {}
+                _ => {}
+            }
+        }
+        if last.elapsed() >= Duration::from_secs(2) {
+            if let Err(e) = app.refresh() {
+                app.status = format!("ошибка обновления: {e}");
+            }
+            last = Instant::now();
+        }
+    };
+    teardown(&mut term);
+    result
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::view::fixture::snapshot;
+    use ratatui::backend::TestBackend;
+
+    fn app() -> App {
+        App::new(snapshot())
+    }
+
+    /// Отрисовка на TestBackend → текст экрана (строки через \n).
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let frame = term.draw(|f| draw(f, app)).unwrap();
+        frame
+            .buffer
+            .content()
+            .chunks(w as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
-    fn test_placeholder() {}
+    fn test_render_shows_identity_gap_and_planes() {
+        let text = screen(&mut app(), 100, 26);
+        assert!(
+            text.contains("НЕ УЧТЕНО"),
+            "остаток обязан быть на экране:\n{text}"
+        );
+        assert!(
+            text.contains("1.0 GiB"),
+            "остаток обязан быть числом:\n{text}"
+        );
+        assert!(text.contains("PSI"), "PSI обязан быть в шапке:\n{text}");
+        assert!(
+            text.contains("баланс"),
+            "активная плоскость подсвечена:\n{text}"
+        );
+        assert!(
+            text.contains("cgroup/namespaces"),
+            "плоскость namespaces доступна:\n{text}"
+        );
+    }
+
+    #[test]
+    fn test_plane_switch_changes_content() {
+        let mut a = app();
+        a.set_plane(Plane::Cgroup);
+        assert!(screen(&mut a, 100, 26).contains("/user.slice/container"));
+        a.set_plane(Plane::Shmem);
+        assert!(screen(&mut a, 100, 26).contains("/dev/shm"));
+        a.set_plane(Plane::Caps);
+        assert!(screen(&mut a, 100, 26).contains("read-only"));
+        a.set_plane(Plane::Processes);
+        assert!(screen(&mut a, 100, 26).contains("PSS"));
+    }
+
+    #[test]
+    fn test_keys_navigate_and_quit() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        let rows = a.grid().len();
+        assert!(rows > 5);
+        assert!(!a.on_key(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(a.sel, 1);
+        a.on_key(KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(a.sel, 0);
+        a.on_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        assert_eq!(a.sel, rows - 1);
+        a.on_key(KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(a.sel, 0);
+        assert!(
+            a.on_key(KeyCode::Char('q'), KeyModifiers::NONE),
+            "q обязан выходить"
+        );
+    }
+
+    #[test]
+    fn test_plane_cycling_wraps_and_hotkeys_work() {
+        let mut a = app();
+        assert_eq!(a.plane, Plane::Balance);
+        a.cycle_plane(true);
+        assert_eq!(a.plane, Plane::Caps, "Tab назад обязан заворачивать");
+        a.cycle_plane(false);
+        assert_eq!(a.plane, Plane::Balance);
+        a.on_key(KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(a.plane, Plane::Shmem);
+        a.on_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(a.plane, Plane::Caps);
+    }
+
+    #[test]
+    fn test_ctrl_c_quits() {
+        let mut a = app();
+        assert!(a.on_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn test_clamp_sel_after_shrink() {
+        let mut a = app();
+        a.sel = 10_000;
+        a.clamp_sel(7);
+        assert_eq!(a.sel, 6, "селект обязан влезать в уменьшившийся набор");
+        a.clamp_sel(0);
+        assert_eq!(a.sel, 0);
+    }
+
+    #[test]
+    fn test_row_lines_fits_width_and_keeps_columns() {
+        let g = view::balance_grid(&snapshot());
+        let lines = row_lines(&g, 60);
+        assert!(lines[0].contains("компонент"));
+        assert!(lines[1].starts_with('─'));
+        for l in &lines {
+            assert!(l.chars().count() <= 60, "строка не влезает в 60: {l:?}");
+        }
+        assert!(lines.iter().any(|l| l.starts_with("НЕ УЧТЕНО")));
+    }
+
+    /// Длинный первый столбец (cgroup-пути) не должен съедать экран: режем самое широкое.
+    #[test]
+    fn test_row_lines_truncates_the_widest_column_first() {
+        let mut g = view::Grid::new(&["a", "note"]);
+        g.push(vec!["pid-1234".into(), "y".repeat(200)]);
+        let lines = row_lines(&g, 30);
+        assert!(
+            lines[2].starts_with("pid-1234"),
+            "первая колонка режется в последнюю очередь"
+        );
+        assert!(lines[2].chars().count() <= 30);
+        assert!(lines[2].ends_with('…'));
+    }
+
+    /// Разрушающая клавиша не имеет права сработать с одного нажатия.
+    #[test]
+    fn test_destructive_key_needs_two_presses_and_dry_run_never_claims_ok() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        assert!(a.pending.is_none());
+        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(
+            matches!(a.pending, Some(control::Pending::Staged(_))),
+            "первое нажатие только показывает план"
+        );
+        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(
+            matches!(a.pending, Some(control::Pending::Armed(_))),
+            "второе — взводит"
+        );
+        a.fire();
+        assert!(
+            a.pending.is_none(),
+            "исполненное действие не может остаться взведённым"
+        );
+        assert_eq!(a.journal.entries.len(), 1);
+        let e = &a.journal.entries[0];
+        assert!(e.dry_run, "по умолчанию dry-run");
+        assert_ne!(
+            e.detail, "ok",
+            "dry-run не имеет права отрапортовать исполнение"
+        );
+    }
+
+    #[test]
+    fn test_any_movement_disarms_the_action() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(a.pending.is_some());
+        a.on_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(
+            a.pending.is_none(),
+            "цель сместилась — подтверждение протухло"
+        );
+        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        a.on_key(KeyCode::Char('u'), KeyModifiers::NONE);
+        assert!(a.pending.is_none(), "u обязана снимать");
+    }
+
+    #[test]
+    fn test_detail_panel_names_the_ghost_holder() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        let idx = view::ranked_processes(&a.snap)
+            .iter()
+            .position(|p| p.pid == 10)
+            .expect("держатель");
+        a.sel = idx;
+        a.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        let text = screen(&mut a, 120, 30);
+        assert!(
+            text.contains("ПРИЗРАКИ"),
+            "drill-down обязан назвать удалённый файл:\n{text}"
+        );
+        assert!(text.contains("/dev/shm/ghost"), "{text}");
+    }
+
+    #[test]
+    fn test_selection_survives_narrow_terminal() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        a.jump_sel(true, a.grid().len());
+        let text = screen(&mut a, 80, 10);
+        assert!(text.contains("процессы"));
+        assert!(a.sel < a.grid().len());
+        assert!(
+            a.viewport <= a.sel,
+            "прокрутка не должна уводить выделенную строку"
+        );
+    }
 }

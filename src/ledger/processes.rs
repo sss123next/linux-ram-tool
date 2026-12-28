@@ -1,8 +1,10 @@
-//! Процессы: `/proc/*/smaps_rollup` → PSS/USS/RSS.
+//! Процессы: `/proc/*/smaps_rollup` → PSS/USS/RSS, `/proc/*/maps` → держатели shmem.
 //! Rootless: setuid-процессы не читаемы — явная пометка, не молчание.
 
 use serde::Serialize;
 use std::path::Path;
+
+use super::tmpfs;
 
 #[derive(Debug, Default, Serialize)]
 pub struct ProcMem {
@@ -13,6 +15,12 @@ pub struct ProcMem {
     pub uss_kb: u64,
     pub rss_kb: u64,
     pub swap_kb: u64,
+    /// Чей cgroup — единственная нить, связывающая процесс с плоскостью namespaces.
+    pub cgroup: String,
+    /// `/dev/shm/*`, memfd и SysV, замапленные этим процессом: память переживает его.
+    pub shm_holders: Vec<String>,
+    /// То же, но файл уже удалён (`(deleted)`): RAM держит дескриптор, в `du` файла нет.
+    pub deleted_holders: Vec<String>,
     /// Почему память не прочитана (пусто = прочитано)
     pub unreadable_reason: Option<String>,
 }
@@ -48,6 +56,12 @@ pub fn read_one(pid: u32) -> ProcMem {
     m.exe = std::fs::read_link(base.join("exe"))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "?".into());
+    m.cgroup = std::fs::read_to_string(base.join("cgroup"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap_or("")
+        .to_string();
     match std::fs::read_to_string(base.join("smaps_rollup")) {
         Ok(t) => {
             let f = parse_smaps(&t);
@@ -66,6 +80,16 @@ pub fn read_one(pid: u32) -> ProcMem {
             })
         })
         .unwrap_or(0);
+    // maps дешёвый (одна строка на маппинг) в отличие от smaps: держатели shmem видны всегда.
+    if let Ok(t) = std::fs::read_to_string(base.join("maps")) {
+        for (path, deleted, _) in tmpfs::shm_holders(&t, pid) {
+            if deleted {
+                m.deleted_holders.push(path);
+            } else {
+                m.shm_holders.push(path);
+            }
+        }
+    }
     m
 }
 

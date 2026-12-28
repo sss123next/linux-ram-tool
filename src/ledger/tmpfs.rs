@@ -89,6 +89,16 @@ pub fn parse_sysvipc_shm(text: &str) -> Vec<SysvSegment> {
     out
 }
 
+/// Размер страницы системы: колонки `rss`/`swap` в `/proc/sysvipc/shm` измерены в страницах.
+pub fn page_size_kb() -> u64 {
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if n > 0 {
+        (n as u64) / 1024
+    } else {
+        4
+    }
+}
+
 /// Держатели shm/memfd по тексту `/proc/<pid>/maps`: возвращает пути сегментов.
 /// Пути удалённых файлов приходят как `/dev/shm/x (deleted)` — скобка снимается,
 /// сам факт сохраняется в флаге `deleted`.
