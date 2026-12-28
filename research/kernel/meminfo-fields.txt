@@ -1,0 +1,9 @@
+62:	show_val_kb(m, "MemAvailable:   ", available);
+105:	show_val_kb(m, "Shmem:          ", i.sharedram);
+109:	show_val_kb(m, "SReclaimable:   ", sreclaimable);
+111:	seq_printf(m, "KernelStack:    %8lu kB\n",
+117:	show_val_kb(m, "PageTables:     ",
+119:	show_val_kb(m, "SecPageTables:  ",
+132:	show_val_kb(m, "Percpu:         ", pcpu_nr_pages());
+144:	show_val_kb(m, "ShmemHugePages: ",
+146:	show_val_kb(m, "ShmemPmdMapped: ",

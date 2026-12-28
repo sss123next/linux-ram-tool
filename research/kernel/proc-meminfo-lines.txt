@@ -1,0 +1,11 @@
+1122: MemTotal
+1193: Shmem
+1274: ShmemHugePages
+1277: ShmemPmdMapped
+1379: .. table:: Table 1-8: IPv6 info in /proc/net
+1395: .. table:: Table 1-9: Network info in /proc/net
+1524: .. table:: Table 1-10: Files in /proc/parport
+1547: .. table:: Table 1-11: Files in /proc/tty
+1658: .. table:: Table 1-12: Files in /proc/fs/ext4/<devname>
+1909: .. Note::
+1996: .. [#] X is the closest dominant peer group under the process's root.  If
