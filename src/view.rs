@@ -49,6 +49,14 @@ pub fn hum_u(kb: u64) -> String {
 
 /// Строка-итог для шапки: честная арифметика вместо «free: available».
 pub fn summary_lines(s: &Snapshot) -> Vec<String> {
+    let mut out = balance_lines(s);
+    out.extend(risk_lines(&s.risk));
+    out
+}
+
+/// Арифметика баланса — без строки риска: так проще проверять и порядок строк,
+/// и то, что «НЕ УЧТЕНО» обязана называться всегда.
+fn balance_lines(s: &Snapshot) -> Vec<String> {
     let b = &s.balance;
     let mut out = vec![format!(
         "used {} = посчитано {} + НЕ УЧТЕНО {}",
@@ -72,6 +80,46 @@ pub fn summary_lines(s: &Snapshot) -> Vec<String> {
 }
 
 /// Итог баланса + все слагаемые + явно выраженный остаток.
+/// Дистанция до OOM — то, по чему решают, что делать в ближайшие секунды.
+///
+/// Отдельная функция от `&Risk`, а не от `&Snapshot`: её обязан видеть тест на
+/// синтетике (307 MiB при 126 GiB и PSI `some` 0.02), а не только на живой машине.
+pub fn risk_lines(r: &crate::ledger::risk::Risk) -> Vec<String> {
+    use crate::ledger::risk::Level;
+    let mut out = vec![match r.headroom_kb {
+        Some(h) => format!(
+            "запас до OOM {} (MemAvailable {} + свободный swap {}) — {}",
+            hum_u(h),
+            hum(r.mem_available_kb),
+            hum_u(r.swap_free_kb.unwrap_or(0)),
+            r.level.text()
+        ),
+        None => format!(
+            "запас до OOM неизмерим (MemAvailable {} · swap {}) — НЕ «покой»",
+            hum(r.mem_available_kb),
+            hum_u(r.swap_total_kb)
+        ),
+    }];
+    if r.psi_blind {
+        out.push(format!(
+            "  ↳ PSI молчит (some {:.2}%) при запасе уровня «{}» — считать по памяти",
+            r.psi_some_avg10.unwrap_or(0.0),
+            r.level.text()
+        ));
+    }
+    if r.strict_commit {
+        out.push(format!(
+            "  ↳ overcommit=2: потолок CommitLimit {} − Committed_AS {}",
+            hum(r.commit_limit_kb),
+            hum(r.committed_as_kb)
+        ));
+    }
+    if r.level == Level::Calm {
+        out.push("  ↳ покой по запасу и давлению; действия не требуются".into());
+    }
+    out
+}
+
 pub fn balance_grid(s: &Snapshot) -> Grid {
     let b = &s.balance;
     let mut g = Grid::new(&["компонент", "память", "доля used"]);
@@ -573,7 +621,7 @@ pub fn ranked_tmpfs(s: &Snapshot) -> Vec<&crate::ledger::tmpfs::TmpfsMount> {
 #[cfg(test)]
 pub(crate) mod fixture {
     use crate::ledger::{
-        cgroup, kernel, measure, meminfo, processes, tmpfs, Availability, Owners, Snapshot,
+        cgroup, kernel, measure, meminfo, processes, risk, tmpfs, Availability, Owners, Snapshot,
     };
 
     pub const MIB: u64 = 1024;
@@ -642,6 +690,9 @@ pub(crate) mod fixture {
             // означал бы «мы не root», и guard молча проходил бы не ту ветку.
             availability: Availability::probe(true, false),
             memory_pressure: None,
+            // Фикстура не знает `MemAvailable`, и строка «запас неизмерим» — как раз
+            // про неё: отсутствие измерения не должно выглядеть покоем.
+            risk: risk::assess(&mi, false, None),
         }
     }
 }

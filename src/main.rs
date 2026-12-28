@@ -4,14 +4,18 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use linux_ram_tool::control::{Action, Engine, Journal};
 
+/// Формат `--act`: `вид:цель[:число]`.
+const ACT_HELP: &str = "kill|term|stop|cont|pageout:<pid> | reap:<pid> | shm:<shmid> | \
+                        cgroup|freeze|thaw:<путь> | high:<путь>:<МиБ|max> | reclaim:<путь>:<МиБ>";
+
 #[derive(Parser)]
 #[command(about = "RAM monitoring and management — full accounting ledger")]
 struct Cli {
     /// Только снимок, без TUI (JSON в stdout)
     #[arg(long)]
     json: bool,
-    /// Одноразовое действие: kill:<pid> | cgroup:<путь> | reap:<pid> | shm:<shmid>
-    #[arg(long, value_name = "ДЕЙСТВИЕ")]
+    /// Одноразовое действие. Без --apply ничего не исполняется (dry-run).
+    #[arg(long, value_name = "ДЕЙСТВИЕ", help = ACT_HELP)]
     act: Option<String>,
     /// Исполнить по-настоящему. Без этого флага — dry-run: показать и выйти.
     #[arg(long)]
@@ -23,24 +27,52 @@ struct Cli {
 
 /// Разбор `--act`. Формат намеренно плоский: действие должно читаться в истории shell.
 fn parse_action(s: &str) -> Result<Action> {
-    let (kind, arg) = s.split_once(':').ok_or_else(|| {
-        anyhow::anyhow!("формат kill:<pid> | cgroup:<путь> | reap:<pid> | shm:<id>")
-    })?;
+    let (kind, arg) = s
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("формат {ACT_HELP}"))?;
     let bad = || anyhow::anyhow!("не удалось разобрать аргумент «{arg}»");
+    let pid = || arg.parse().map_err(|_| bad());
     Ok(match kind {
-        "kill" => Action::Kill {
-            pid: arg.parse().map_err(|_| bad())?,
-        },
-        "reap" => Action::ReapGhosts {
-            pid: arg.parse().map_err(|_| bad())?,
-        },
+        "kill" => Action::Kill { pid: pid()? },
+        "term" => Action::Terminate { pid: pid()? },
+        "stop" => Action::Stop { pid: pid()? },
+        "cont" => Action::Resume { pid: pid()? },
+        "pageout" => Action::Pageout { pid: pid()? },
+        "reap" => Action::ReapGhosts { pid: pid()? },
         "shm" => Action::RemoveShm {
             shmid: arg.parse().map_err(|_| bad())?,
         },
         "cgroup" => Action::KillCgroup {
             path: arg.to_string(),
         },
-        other => bail!("неизвестное действие «{other}»"),
+        "freeze" => Action::FreezeCgroup {
+            path: arg.to_string(),
+        },
+        "thaw" => Action::ThawCgroup {
+            path: arg.to_string(),
+        },
+        // Число — в МиБ: байты в командной строке никто не считает, а гигабайты
+        // целыми числами не задают. Путь может содержать всё что угодно, поэтому
+        // значение отделяем от последнего двоеточия.
+        "reclaim" => {
+            let (path, mib) = arg.rsplit_once(':').ok_or_else(bad)?;
+            Action::Reclaim {
+                path: path.to_string(),
+                kb: mib.parse::<u64>().map_err(|_| bad())?.saturating_mul(1024),
+            }
+        }
+        "high" => {
+            let (path, val) = arg.rsplit_once(':').ok_or_else(bad)?;
+            let kb = match val {
+                "max" => None,
+                mib => Some(mib.parse::<u64>().map_err(|_| bad())?.saturating_mul(1024)),
+            };
+            Action::CapMemoryHigh {
+                path: path.to_string(),
+                kb,
+            }
+        }
+        other => bail!("неизвестное действие «{other}», ждём: {ACT_HELP}"),
     })
 }
 
@@ -57,7 +89,8 @@ fn main() -> Result<()> {
         let snap = linux_ram_tool::ledger::snapshot()?;
         let action = parse_action(spec)?;
         // Права берутся из пробы этого запуска, а не из «мы же root».
-        let outcome = Engine::new(&snap).run(&action, !cli.apply);
+        let mut engine = Engine::new(&snap);
+        let outcome = engine.run(&action, !cli.apply);
         println!("{outcome}");
         if !cli.apply && !outcome.detail.starts_with("отказ") {
             println!("dry-run: ничего не изменено; повторите с --apply");
@@ -102,6 +135,60 @@ mod tests {
         );
     }
 
+    /// Мягкие ступени обязаны быть доступны из CLI так же, как из TUI: скрипт
+    /// троттлинга не должен требовать интерактива.
+    #[test]
+    fn test_parse_action_soft_steps() {
+        assert_eq!(parse_action("stop:42").unwrap(), Action::Stop { pid: 42 });
+        assert_eq!(parse_action("cont:42").unwrap(), Action::Resume { pid: 42 });
+        assert_eq!(
+            parse_action("term:42").unwrap(),
+            Action::Terminate { pid: 42 }
+        );
+        assert_eq!(
+            parse_action("pageout:42").unwrap(),
+            Action::Pageout { pid: 42 }
+        );
+        assert_eq!(
+            parse_action("freeze:/sys/fs/cgroup/user.slice/x").unwrap(),
+            Action::FreezeCgroup {
+                path: "/sys/fs/cgroup/user.slice/x".into()
+            }
+        );
+        assert_eq!(
+            parse_action("thaw:/sys/fs/cgroup/x").unwrap(),
+            Action::ThawCgroup {
+                path: "/sys/fs/cgroup/x".into()
+            }
+        );
+    }
+
+    /// Число в МиБ, путь — до последнего двоеточия; `max` снимает лимит.
+    #[test]
+    fn test_parse_action_sizes_are_mib() {
+        assert_eq!(
+            parse_action("high:/sys/fs/cgroup/x:512").unwrap(),
+            Action::CapMemoryHigh {
+                path: "/sys/fs/cgroup/x".into(),
+                kb: Some(512 * 1024),
+            }
+        );
+        assert_eq!(
+            parse_action("high:/sys/fs/cgroup/x:max").unwrap(),
+            Action::CapMemoryHigh {
+                path: "/sys/fs/cgroup/x".into(),
+                kb: None,
+            }
+        );
+        assert_eq!(
+            parse_action("reclaim:/sys/fs/cgroup/x:64").unwrap(),
+            Action::Reclaim {
+                path: "/sys/fs/cgroup/x".into(),
+                kb: 64 * 1024,
+            }
+        );
+    }
+
     #[test]
     fn test_parse_action_rejects_garbage() {
         assert!(
@@ -114,5 +201,11 @@ mod tests {
             parse_action("kill:-1").is_err(),
             "отрицательный pid — это процессная группа"
         );
+        assert!(
+            parse_action("high:/sys/fs/cgroup/x").is_err(),
+            "лимит без числа — не лимит"
+        );
+        assert!(parse_action("high:/x:notanumber").is_err());
+        assert!(parse_action("reclaim:/x").is_err());
     }
 }

@@ -12,6 +12,7 @@ pub mod kernel;
 pub mod meminfo;
 pub mod processes;
 pub mod psi;
+pub mod risk;
 pub mod tmpfs;
 
 use serde::Serialize;
@@ -26,6 +27,8 @@ pub struct Snapshot {
     /// а адресата у неё нет. Пусто — только когда слепых зон действительно нет.
     pub blind_spots: Vec<cgroup::BlindSpot>,
     pub availability: Availability,
+    /// Запас до OOM: по памяти, а не по PSI — PSI умеет молчать за минуту до oomd.
+    pub risk: risk::Risk,
     /// Давление памяти; `None` — PSI выключен, и это не «нулевое давление».
     pub memory_pressure: Option<psi::Pressure>,
 }
@@ -227,13 +230,15 @@ pub fn snapshot() -> anyhow::Result<Snapshot> {
     let mounts = std::fs::read_to_string("/proc/mounts")?;
     let owners = collect_owners(&mounts);
     let blind_spots = cgroup_blind_spots(&owners);
+    let memory_pressure = psi::read_memory();
     Ok(Snapshot {
         balance: measure(&mi),
         slices: kernel::slices(&mi),
         owners,
         blind_spots,
         availability: probe_availability(&mounts),
-        memory_pressure: psi::read_memory(),
+        risk: risk::assess(&mi, risk::read_overcommit_strict(), memory_pressure),
+        memory_pressure,
     })
 }
 

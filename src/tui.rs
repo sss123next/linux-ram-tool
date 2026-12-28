@@ -257,6 +257,47 @@ impl App {
                 };
                 false
             }
+            // Мягкие ступени лестницы: клавиша только готовит действие, подтверждение
+            // по-прежнему `c`. `s` — стоп/продолжить, `f` — заморозка cgroup,
+            // `h` — потолок memory.high, `x` — memory.reclaim.
+            KeyCode::Char('s') | KeyCode::Char('f') | KeyCode::Char('h') | KeyCode::Char('x') => {
+                let staged = match (code, self.plane) {
+                    (KeyCode::Char('s'), Plane::Processes) => {
+                        control::stop_toggle(&self.snap, self.sel)
+                    }
+                    (KeyCode::Char('f'), Plane::Cgroup) => {
+                        control::freeze_toggle(&self.snap, self.sel)
+                    }
+                    (KeyCode::Char('h'), Plane::Cgroup) => {
+                        control::cap_target(&self.snap, self.sel)
+                    }
+                    (KeyCode::Char('x'), Plane::Cgroup) => {
+                        control::reclaim_target(&self.snap, self.sel)
+                    }
+                    _ => None,
+                };
+                self.pending = staged.map(Pending::Staged);
+                self.status = match &self.pending {
+                    Some(p) => p.prompt(self.dry_run),
+                    None => "на этой плоскости такой ступени нет".into(),
+                };
+                false
+            }
+            // `z` — откат последнего обратимого шага этого запуска (стоп, freeze,
+            // memory.high). Необратимое в стек не попадало, поэтому и не откатится.
+            KeyCode::Char('z') => {
+                match self.engine.undo(self.dry_run) {
+                    Some(o) => {
+                        self.status = o.to_string();
+                        self.journal.push(o);
+                        if !self.dry_run {
+                            let _ = self.refresh();
+                        }
+                    }
+                    None => self.status = "откатывать нечего: обратимых шагов не было".into(),
+                }
+                false
+            }
             KeyCode::Char(c @ '1'..='5') => {
                 if let Some(&p) = Plane::ALL.get(c as usize - '1' as usize) {
                     self.set_plane(p);
@@ -351,15 +392,20 @@ pub fn row_lines(g: &view::Grid, width: usize) -> Vec<String> {
 
 fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    let summary_text = view::summary_lines(&app.snap);
+    // Шапка теперь больше трёх строк (запас до OOM + оговорки): фиксируем её по
+    // содержимому, иначе таблицы срежут ровно те строки, где написано «КРИТИЧЕСКИ».
+    let want = summary_text.len() as u16 + 2;
+    let cap = area.height.saturating_sub(6).max(4);
     let [top, table, tabs] = Layout::vertical([
-        Constraint::Length(5),
+        Constraint::Length(want.min(cap)),
         Constraint::Min(3),
         Constraint::Length(1),
     ])
     .areas(area);
 
     let summary = Paragraph::new(
-        view::summary_lines(&app.snap)
+        summary_text
             .into_iter()
             .map(|s| Line::from(vec![Span::raw(s)]))
             .collect::<Vec<Line>>(),
