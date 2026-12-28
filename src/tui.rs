@@ -114,6 +114,46 @@ impl App {
         }
     }
 
+    /// Всё, что пользователь видит в этот момент, свёрнуто в одну строку. Совпала с
+    /// прошлой — значит перерисовывать нечего; не совпала — рисуем новый кадр.
+    ///
+    /// Размер терминала входит в подпись: после ресайза обязан выйти новый кадр, даже
+    /// если данные не шевельнулись. Подпись строится по тем же данным, что и экран,
+    /// поэтому равные подписи обязаны давать равный экран — иначе «пропустить кадр»
+    /// означало бы «потерять кадр» (см. `test_signature_agrees_with_the_rendered_screen`).
+    pub fn frame_sig(&self, w: u16, h: u16) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}",
+            self.plane.title(),
+            self.sel,
+            self.viewport,
+            if self.dry_run { "dry" } else { "live" },
+            if self.detail { "detail" } else { "" },
+        );
+        for line in view::summary_lines(&self.snap) {
+            let _ = writeln!(s, "{line}");
+        }
+        let g = self.grid();
+        for line in row_lines(&g, (w as usize).saturating_sub(2)) {
+            let _ = writeln!(s, "{line}");
+        }
+        if self.detail {
+            for line in self.detail_lines() {
+                let _ = writeln!(s, "{line}");
+            }
+        }
+        let pending = match &self.pending {
+            None => String::new(),
+            Some(Pending::Staged(a)) => format!("взведено: {a:?}"),
+            Some(Pending::Armed(a)) => format!("готово: {a:?}"),
+        };
+        let _ = write!(s, "\u{1}{}\u{1}{pending}", self.status);
+        s
+    }
+
     /// Живой снимок: `/proc` + обход cgroup-дерева. Дорого, поэтому по таймеру.
     pub fn refresh(&mut self) -> Result<()> {
         self.snap = crate::ledger::snapshot()?;
@@ -377,7 +417,9 @@ pub fn row_lines(g: &view::Grid, width: usize) -> Vec<String> {
             break; // дальше резать нечего: оставляем переполнение, а не кашу из одной буквы
         }
         let excess = total_width(&widths) - width;
-        widths[i] = (w - excess).max(COL_MIN);
+        // Насыщенная арифметика обязательна: на узком терминале excess бывает больше
+        // самой широкой колонки, и обычное вычитание падало бы (0×0 pty — его частный случай).
+        widths[i] = w.saturating_sub(excess).max(COL_MIN);
     }
 
     let rule = "─".repeat(total_width(&widths).min(width));
@@ -527,16 +569,46 @@ fn draw_frame(term: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> i
     Ok(())
 }
 
-/// Живой цикл: опрос событий 250 мс, автообновление раз в 2 с.
+/// Интервал обновления снапшота, пока картинка живая.
+const REFRESH: Duration = Duration::from_secs(2);
+/// Полка, до которой растягивается опрос, когда на экране ничего не меняется.
+const REFRESH_MAX: Duration = Duration::from_secs(20);
+
+/// Пока кадр не меняется, обход `/proc` дорожает вдвое за пропуск (2→4→8→16 с, не
+/// дальше полки): дороже обхода в цикле ничего нет, а платить ему за отсутствие
+/// изменений незачем. Любой клавишный ввод или изменившийся кадр возвращают 2 с.
+fn backoff(skips: u32) -> Duration {
+    REFRESH
+        .saturating_mul(1u32 << skips.min(3))
+        .min(REFRESH_MAX)
+}
+
+/// Цикл рисует по событию, а не по будильнику: кадр выходит только когда подпись
+/// экрана изменилась. Таймер остался, но он обновляет данные, а не терминал, и на
+/// тихой машине растягивается до `REFRESH_MAX`. `event::poll` возвращается на первой
+/// же клавише, поэтому отзывчивость от длинного ожидания не страдает.
 pub fn run() -> Result<()> {
     let mut app = App::new(crate::ledger::snapshot()?);
     let mut term = setup()?;
-    let mut last = Instant::now();
+    let mut last_sig = String::new();
+    let mut skips = 0u32;
+    // Первый снимок уже снят в `App::new`, поэтому следующий — через полный интервал,
+    // а не немедленно: двойной обход `/proc` на старте был бы чистым расточительством.
+    let mut next = Instant::now() + REFRESH;
     let result = loop {
-        if let Err(e) = draw_frame(&mut term, &mut app) {
-            break Err(e.into());
+        let size = term.size()?;
+        let sig = app.frame_sig(size.width, size.height);
+        if sig != last_sig {
+            if let Err(e) = draw_frame(&mut term, &mut app) {
+                break Err(e.into());
+            }
+            last_sig = sig;
+            skips = 0;
+        } else {
+            skips += 1;
         }
-        if event::poll(Duration::from_millis(250))? {
+        let budget = next.saturating_duration_since(Instant::now());
+        if event::poll(budget)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
                     if app.on_key(k.code, k.modifiers) {
@@ -547,16 +619,19 @@ pub fn run() -> Result<()> {
                     if matches!(app.pending, Some(Pending::Armed(_))) {
                         app.fire();
                     }
+                    // Интерес к машине вернулся: не растягиваем опрос.
+                    skips = 0;
+                    next = Instant::now() + REFRESH;
                 }
                 Event::Resize(_, _) => {}
                 _ => {}
             }
         }
-        if last.elapsed() >= Duration::from_secs(2) {
+        if Instant::now() >= next {
             if let Err(e) = app.refresh() {
                 app.status = format!("ошибка обновления: {e}");
             }
-            last = Instant::now();
+            next = Instant::now() + backoff(skips);
         }
     };
     teardown(&mut term);
@@ -773,5 +848,130 @@ mod tests {
             a.viewport <= a.sel,
             "прокрутка не должна уводить выделенную строку"
         );
+    }
+
+    /// Цикл пропускает кадр по совпадению подписи, поэтому подпись обязана двигаться
+    /// вслед за экраном: «пропустить кадр» не имеет права означать «потерять кадр».
+    #[test]
+    fn test_signature_agrees_with_the_rendered_screen() {
+        let mut a = app();
+        let s0 = a.frame_sig(100, 26);
+        let t0 = screen(&mut a, 100, 26);
+        assert_eq!(
+            s0,
+            a.frame_sig(100, 26),
+            "без изменений подпись обязана стоять на месте"
+        );
+        assert_eq!(t0, screen(&mut a, 100, 26));
+
+        a.snap.balance.unaccounted_kb = 5 * 1024 * 1024;
+        assert_ne!(s0, a.frame_sig(100, 26), "число в шапке изменилось");
+        assert_ne!(t0, screen(&mut a, 100, 26), "и экран за ним");
+
+        let mut b = app();
+        b.snap.balance.unaccounted_kb = a.snap.balance.unaccounted_kb;
+        assert_eq!(
+            b.frame_sig(100, 26),
+            a.frame_sig(100, 26),
+            "одинаковые данные обязаны давать одинаковую подпись"
+        );
+    }
+
+    /// В подпись входит не только память, но и весь остальной видимый интерфейс.
+    #[test]
+    fn test_signature_covers_the_interface_not_only_the_data() {
+        let base = app().frame_sig(90, 24);
+        assert_ne!(base, app().frame_sig(90, 25), "ресайз — это новый кадр");
+        assert_ne!(base, app().frame_sig(80, 24), "ширина меняет раскладку");
+
+        let mut x = app();
+        x.plane = Plane::Caps;
+        assert_ne!(base, x.frame_sig(90, 24), "другая плоскость");
+
+        let mut x = app();
+        x.sel = 1;
+        assert_ne!(
+            base,
+            x.frame_sig(90, 24),
+            "подсветка строки — видимое изменение"
+        );
+
+        let mut x = app();
+        x.viewport = 3;
+        assert_ne!(base, x.frame_sig(90, 24), "прокрутка");
+
+        let mut x = app();
+        x.dry_run = false;
+        assert_ne!(
+            base,
+            x.frame_sig(90, 24),
+            "боевой режим обязан быть в подписи"
+        );
+
+        let mut x = app();
+        x.detail = true;
+        assert_ne!(base, x.frame_sig(90, 24), "drill-down");
+
+        let mut x = app();
+        x.status = "сделано".into();
+        assert_ne!(base, x.frame_sig(90, 24), "строка статуса");
+
+        let mut x = app();
+        x.pending = Some(Pending::Staged(control::Action::Stop { pid: 4242 }));
+        assert_ne!(base, x.frame_sig(90, 24), "взведённое действие");
+
+        let mut x = app();
+        x.pending = Some(Pending::Armed(control::Action::Stop { pid: 4242 }));
+        assert_ne!(base, x.frame_sig(90, 24), "готовое к удару действие");
+    }
+
+    /// Модель решения, которое принимает цикл: кадр выходит по изменению подписи.
+    /// Десять витков на неизменном состоянии обязаны нарисовать ровно один кадр.
+    #[test]
+    fn test_unchanged_state_paints_exactly_one_frame() {
+        let a = app();
+        let mut last = String::new();
+        let mut draws = 0;
+        for _ in 0..10 {
+            let sig = a.frame_sig(80, 24);
+            if sig != last {
+                draws += 1;
+                last = sig;
+            }
+        }
+        assert_eq!(
+            draws, 1,
+            "без изменений экран обязан остаться в одиночестве"
+        );
+    }
+
+    /// Растяжение опроса — только для тишины: дальше полки не идём, иначе данные
+    /// начнут отставать от реальности незаметно для пользователя.
+    #[test]
+    fn test_polling_backs_off_only_while_nothing_changes() {
+        assert_eq!(backoff(0), Duration::from_secs(2));
+        assert_eq!(backoff(1), Duration::from_secs(4));
+        assert_eq!(backoff(2), Duration::from_secs(8));
+        assert_eq!(backoff(3), Duration::from_secs(16));
+        assert_eq!(
+            backoff(99),
+            Duration::from_secs(16),
+            "дальше полки не растягиваем"
+        );
+    }
+
+    /// Узкий терминал — не причина умирать: на pty 0×0 этот путь живьём и рухнул
+    /// (`excess` оказался больше самой широкой колонки).
+    #[test]
+    fn test_narrow_terminal_trims_instead_of_panicking() {
+        let g = app().grid();
+        for w in [0usize, 1, 3, 7, 11, 20, 40] {
+            let lines = row_lines(&g, w);
+            assert_eq!(lines.len(), g.len() + 2, "на ширине {w} потеряны строки");
+        }
+        for (w, h) in [(8, 6), (12, 8), (20, 10), (40, 12)] {
+            let text = screen(&mut app(), w, h);
+            assert!(!text.is_empty(), "на {w}×{h} обязан быть хотя бы кадр");
+        }
     }
 }
