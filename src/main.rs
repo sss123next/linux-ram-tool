@@ -7,7 +7,8 @@ use linux_ram_tool::theme::{Theme, ThemeName};
 
 /// Формат `--act`: `вид:цель[:число]`.
 const ACT_HELP: &str = "kill|term|stop|cont|chill|pageout:<pid> | reap:<pid> | shm:<shmid> | \
-                        cgroup|freeze|thaw:<путь> | high:<путь>:<МиБ|max> | reclaim:<путь>:<МиБ>";
+                        enter:<pid> | cgroup|freeze|thaw:<путь> | high:<путь>:<МиБ|max> | \
+                        reclaim:<путь>:<МиБ>";
 
 #[derive(Parser)]
 #[command(about = "RAM monitoring and management — full accounting ledger")]
@@ -51,6 +52,9 @@ fn parse_action(s: &str) -> Result<Action> {
         "chill" => Action::Chill { pid: pid()? },
         "pageout" => Action::Pageout { pid: pid()? },
         "reap" => Action::ReapGhosts { pid: pid()? },
+        // Не меняет ничего: входим в namespace'ы цели потомком и докладываем, что
+        // видно изнутри. Требует --apply наравне с остальными — правило одно.
+        "enter" => Action::Enter { pid: pid()? },
         "shm" => Action::RemoveShm {
             shmid: arg.parse().map_err(|_| bad())?,
         },
@@ -173,6 +177,17 @@ mod tests {
                 path: "/sys/fs/cgroup/x".into()
             }
         );
+    }
+
+    /// Наблюдение изнутри — действие, а не отдельный режим: обязано читаться из
+    /// истории shell так же, как остальная лестница.
+    #[test]
+    fn test_parse_action_enter() {
+        assert_eq!(
+            parse_action("enter:4242").unwrap(),
+            Action::Enter { pid: 4242 }
+        );
+        assert!(parse_action("enter:").is_err());
     }
 
     /// Число в МиБ, путь — до последнего двоеточия; `max` снимает лимит.

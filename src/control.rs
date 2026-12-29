@@ -100,11 +100,16 @@ pub enum Action {
     RemoveShm {
         shmid: u64,
     },
+    /// Войти в namespace'ы цели (`setns`) и доложить, что видно изнутри. RAM не меняет.
+    Enter {
+        pid: u32,
+    },
 }
 
 impl Action {
     pub fn ladder(&self) -> &'static str {
         match self {
+            Action::Enter { .. } => LADDER[0],
             Action::Stop { .. } | Action::Resume { .. } => LADDER[1],
             Action::CapMemoryHigh { .. } => LADDER[2],
             Action::FreezeCgroup { .. } | Action::ThawCgroup { .. } => LADDER[3],
@@ -142,6 +147,7 @@ impl Action {
                 format!("unlink {path} (через pid {through_pid})")
             }
             Action::RemoveShm { shmid } => format!("shmctl(IPC_RMID) #{shmid}"),
+            Action::Enter { pid } => format!("setns вход в namespace {pid}"),
         }
     }
 
@@ -164,6 +170,7 @@ impl Action {
             Action::ReapGhosts { .. } => "вернёт ровно размер удалённых файлов",
             Action::RemoveTmpfsFile { .. } => "вернёт размер файла, когда держатели закроют fd",
             Action::RemoveShm { .. } => "RMID: страницы уйдут после отсоединения всех держателей",
+            Action::Enter { .. } => "RAM не меняет: только смотрим изнутри, мир не трогаем",
             Action::Terminate { .. } => "освободит всё, если процесс согласен умереть от SIGTERM",
             Action::Kill { .. } => "освободит PSS и призраков безвозвратно",
             Action::KillCgroup { .. } => "убьёт все процессы cgroup, включая невидимые в /proc",
@@ -227,6 +234,10 @@ impl Action {
                     Err(MADVISE_DENIED.into())
                 }
             }
+            // setns назовёт причину сам (EPERM/EINVAL по каждому namespace'у);
+            // гадать по euid здесь нечего — отказ обязан быть услышан, а не придуман
+            // заранее.
+            Action::Enter { .. } => Ok(()),
             Action::RemoveTmpfsFile { .. } | Action::RemoveShm { .. } => {
                 if av.euid_root {
                     Ok(())
@@ -684,6 +695,12 @@ impl Engine {
                 check_tmpfs_target(path, &self.roots).map(|_| ())
             }
             Action::RemoveShm { .. } => Ok(()),
+            // Входим в тот же процесс, что показали: проверка на переиспользование
+            // pid обязательна и для наблюдения — иначе докладываем про чужого.
+            Action::Enter { pid } => {
+                self.guard.check(*pid)?;
+                self.check_identity(*pid)
+            }
             Action::KillCgroup { path }
             | Action::FreezeCgroup { path }
             | Action::ThawCgroup { path }
@@ -758,6 +775,7 @@ impl Engine {
                 }
             }
             Action::RemoveShm { shmid } => shm_rmid(*shmid),
+            Action::Enter { pid } => crate::enter::enter(*pid).summary(),
         };
         // Откат стопа не зависит от прежнего состояния, поэтому здесь; `freeze` и
         // `memory.high` уточняют его в своей ветке — там надо помнить прежнее значение.
@@ -768,6 +786,11 @@ impl Engine {
                 self.reverts
                     .push((a.describe(), Action::Resume { pid: *pid }));
             }
+        }
+        // Наблюдение изнутри память не освобождает: мерить сдвиг `used` здесь —
+        // сочинять цифру, которой нет.
+        if matches!(a, Action::Enter { .. }) {
+            return o;
         }
         // Мгновенный сдвиг `used`: ядро освобождает страницы асинхронно, поэтому
         // ноль здесь — не «не сработало», а «ещё не дошло». Освежение снимка покажет факт.
@@ -1598,9 +1621,53 @@ mod tests {
             },
             Action::Pageout { pid: 7 },
             Action::RemoveShm { shmid: 1 },
+            Action::Enter { pid: 7 },
         ] {
             assert!(a.revert().is_none(), "{a:?} необратим");
         }
+    }
+
+    /// Наблюдение — нижняя ступень: оно не освобождает память и не имеет отката,
+    /// зато обязано назвать причину, с которой `setns` не пустил.
+    #[test]
+    fn test_enter_is_the_bottom_step_and_names_the_refusal() {
+        assert_eq!(Action::Enter { pid: 7 }.ladder(), LADDER[0]);
+        assert!(Action::Enter { pid: 7 }.effect().contains("не меняет"));
+        let mut e = engine();
+        let o = e.run(&Action::Enter { pid: 999_999 }, false);
+        assert_eq!(o.step, LADDER[0], "{o}");
+        assert!(
+            o.detail.contains("ENOENT") || o.detail.contains("не состоялся"),
+            "несуществующий pid обязан быть назван: {o}"
+        );
+        // Себя в наблюдение не пускаем: guard считает нас защищённой мишенью, и это
+        // верно — свой namespace-набор изучают не через setns.
+        let me = e.run(
+            &Action::Enter {
+                pid: std::process::id(),
+            },
+            false,
+        );
+        assert!(me.detail.starts_with("отказ"), "{me}");
+        // Наблюдение не освобождает память — врать сдвигом `used` нечем.
+        assert_eq!(o.released_kb, 0, "{o}");
+    }
+
+    /// Реальный `setns`: ребёнок живёт в наших namespace'ах, значит вход в них открыт
+    /// и цифры изнутри обязаны сойтись с наружным подсчётом (или честно разойтись).
+    #[test]
+    fn test_enter_a_child_reports_the_view_from_inside() {
+        let mut e = engine();
+        let mut child = spawn_sleep();
+        let pid = child.id();
+        let o = e.run(&Action::Enter { pid }, false);
+        let _ = child.wait();
+        assert_eq!(o.step, LADDER[0], "{o}");
+        assert!(!o.detail.starts_with("отказ"), "{o}");
+        assert!(
+            o.detail.contains("задачи"),
+            "обязаны сравнить внутреннее с наружным: {o}"
+        );
     }
 
     #[test]
