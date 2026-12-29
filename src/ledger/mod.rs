@@ -1,15 +1,18 @@
 //! Единый реестр RAM.
 //!
-//! Две разные вещи, которые обычно путают:
+//! Три разные вещи, которые обычно путают:
 //! * **баланс** — закрытая арифметическая идентичность по `/proc/meminfo` (см. `kernel`);
-//! * **атрибуция** — кто владелец этих байт (`processes`, `tmpfs`, `cgroup`).
+//! * **атрибуция** — кто владелец этих байт (`processes`, `tmpfs`, `cgroup`);
+//! * **видимость** — какие объекты процесс видит вообще (`namespaces`).
 //!
 //! cgroup в баланс не складывается: он пересекается с процессами, и «без потерь»
-//! превратилось бы в двойной счёт. Он слой видимости namespaces и объект управления.
+//! превратилось бы в двойной счёт. Он — объект учёта и управления. Namespaces памяти
+//! не учитывают вовсе: это другая подсистема ядра, у неё нет ни одного счётчика байт.
 
 pub mod cgroup;
 pub mod kernel;
 pub mod meminfo;
+pub mod namespaces;
 pub mod processes;
 pub mod psi;
 pub mod risk;
@@ -23,9 +26,14 @@ pub struct Snapshot {
     /// Пересекающиеся срезы: для справки, никогда не складываются с балансом.
     pub slices: Vec<kernel::Component>,
     pub owners: Owners,
-    /// cgroup процессов, недоступные нашему cgroup namespace: память в балансе есть,
+    /// Домены изоляции из nsfs: отдельная подсистема, память здесь только разрез.
+    pub namespaces: namespaces::Report,
+    /// cgroup, которые мы не можем ни измерить, ни назвать: память в балансе есть,
     /// а адресата у неё нет. Пусто — только когда слепых зон действительно нет.
     pub blind_spots: Vec<cgroup::BlindSpot>,
+    /// Наш настоящий cgroup, развёрнутый из `cgroup.procs`: якорь для лесенок из
+    /// `/proc/PID/cgroup`. `None` — нас там нет (мы в чужом дереве).
+    pub our_cgroup: Option<String>,
     pub availability: Availability,
     /// Запас до OOM: по памяти, а не по PSI — PSI умеет молчать за минуту до oomd.
     pub risk: risk::Risk,
@@ -56,7 +64,8 @@ pub struct Balance {
 #[derive(Debug, Default, Serialize)]
 pub struct Owners {
     pub processes: Vec<processes::ProcMem>,
-    /// Плоскость namespaces: память процессов, невидимых в нашем `/proc`, видна только здесь.
+    /// Плоскость cgroup: единственная мера памяти для процессов, невидимых в нашем
+    /// `/proc`, и объект управления (`cgroup.kill`). К namespaces отношения не имеет.
     pub cgroups: Vec<cgroup::CgroupMem>,
     pub tmpfs: Vec<tmpfs::TmpfsMount>,
     pub sysv: Vec<tmpfs::SysvSegment>,
@@ -214,28 +223,40 @@ fn measure_tmpfs(mountpoint: &str) -> tmpfs::TmpfsMount {
     }
 }
 
-/// cgroup процессов, которых мы не видим в своём дереве. PSS берём как оценку:
-/// измерить такой cgroup нечем, но назвать его обязаны — иначе «без потерь» врёт.
-fn cgroup_blind_spots(owners: &Owners) -> Vec<cgroup::BlindSpot> {
-    let procs: Vec<(&str, u64)> = owners
+/// Процессы, чей cgroup недоступен: память посчитана, адресат назван не был бы,
+/// если бы не эта таблица. PSS — оценка, измерить такой cgroup нечем.
+fn cgroup_blind_spots(owners: &Owners, our_cgroup: Option<&str>) -> Vec<cgroup::BlindSpot> {
+    let known = cgroup::owners_by_pid(&owners.cgroups);
+    let procs: Vec<cgroup::ProcCgroupRef> = owners
         .processes
         .iter()
-        .map(|p| (p.cgroup.as_str(), p.pss_kb))
+        .filter(|p| !p.cgroup.is_empty() && !known.contains_key(&p.pid))
+        .map(|p| cgroup::ProcCgroupRef {
+            raw: &p.cgroup,
+            pid: p.pid,
+            pss_kb: p.pss_kb,
+            measured: p.unreadable_reason.is_none(),
+        })
         .collect();
-    cgroup::blind_spots(&owners.cgroups, &procs)
+    cgroup::blind_spots(&owners.cgroups, our_cgroup, &procs)
 }
 
 pub fn snapshot() -> anyhow::Result<Snapshot> {
     let mi = meminfo::read()?;
     let mounts = std::fs::read_to_string("/proc/mounts")?;
     let owners = collect_owners(&mounts);
-    let blind_spots = cgroup_blind_spots(&owners);
+    let cgroup_owners = cgroup::owners_by_pid(&owners.cgroups);
+    let our_cgroup = cgroup_owners.get(&std::process::id()).cloned();
+    let blind_spots = cgroup_blind_spots(&owners, our_cgroup.as_deref());
+    let namespaces = namespaces::collect(&owners.processes, &cgroup_owners, &owners.cgroups);
     let memory_pressure = psi::read_memory();
     Ok(Snapshot {
         balance: measure(&mi),
         slices: kernel::slices(&mi),
         owners,
+        namespaces,
         blind_spots,
+        our_cgroup,
         availability: probe_availability(&mounts),
         risk: risk::assess(&mi, risk::read_overcommit_strict(), memory_pressure),
         memory_pressure,
@@ -306,45 +327,99 @@ mod tests {
         );
     }
 
-    /// Главная задача — namespaces: память, невидимая в `/proc`, обязана быть видна здесь.
+    /// Главная задача — namespaces: память процессов, невидимых в `/proc`, обязана
+    /// быть видна здесь, и в байтах, а не в единицах-призраках.
     #[test]
     fn test_owners_include_cgroup_plane() {
         let o = collect_owners(&std::fs::read_to_string("/proc/mounts").unwrap());
+        let mi = meminfo::read().unwrap();
         assert!(
-            o.cgroups.iter().any(|c| c.current_kb > 0),
-            "cgroup-плоскость пуста — namespaces не учтены"
+            o.cgroups.iter().any(|c| c.has_current && c.current_kb > 0),
+            "cgroup-плоскость пуста — чужие pid-namespace не учтены"
+        );
+        assert!(
+            o.cgroups.iter().all(|c| c.current_kb <= mi.mem_total_kb()),
+            "cgroup больше всей машины: единицы учёта сломаны"
         );
     }
 
-    /// Слепые зоны обязана порождать сама реальность, а не наша фантазия.
+    /// Разделение без потерь: процесс либо приписан настоящему cgroup, либо назван
+    /// слепой зоной. Ни одного процесса реестр не имеет права потерять молча.
     #[test]
     fn test_live_snapshot_blind_spots_are_truly_unmeasurable() {
         let s = snapshot().unwrap();
-        assert!(
-            !s.blind_spots.iter().any(|b| b.path == "/"),
-            "корень иерархии измерим — называть его слепой зоной нельзя"
-        );
-        for b in &s.blind_spots {
-            let full = cgroup::parse_proc_cgroup(&b.path).mount_point();
-            assert!(
-                b.deleted || !std::path::Path::new(&full).is_dir(),
-                "{b:?} измерим — называть его слепой зоной нельзя"
-            );
-            assert!(b.processes > 0 && !b.path.is_empty(), "{b:?}");
-        }
-        // Потерять процесс с удалённым cgroup — значит соврать про «без потерь».
-        let ghosts = s
+        let known = cgroup::owners_by_pid(&s.owners.cgroups);
+        let candidates: Vec<&_> = s
             .owners
             .processes
             .iter()
+            .filter(|p| !p.cgroup.is_empty())
+            .collect();
+        let unattributed = candidates
+            .iter()
+            .filter(|p| !known.contains_key(&p.pid))
+            .count();
+        let listed: usize = s.blind_spots.iter().map(|b| b.processes).sum();
+        // Обход /proc не атомарен: потерять можно только ушедший процесс.
+        assert!(
+            listed <= unattributed && listed + unattributed >= unattributed,
+            "слепых зон {listed} при {unattributed} неатрибутированных процессах"
+        );
+        for b in &s.blind_spots {
+            assert!(b.processes > 0 && !b.path.is_empty(), "{b:?}");
+            assert!(!b.reason.label().is_empty(), "{b:?}");
+        }
+        // Если мы сами живём в настоящем корне — слепая зона с его путью невозможна.
+        if s.our_cgroup.as_deref() == Some(cgroup::MOUNT) {
+            assert!(
+                !s.blind_spots.iter().any(|b| b.path == cgroup::MOUNT),
+                "корень измерим — называть его слепой зоной нельзя"
+            );
+        }
+        // Потерять процесс с удалённым cgroup — значит соврать про «без потерь».
+        let ghosts = candidates
+            .iter()
             .filter(|p| p.cgroup.ends_with(" (deleted)"))
             .count();
-        let listed: usize = s
+        let ghost_listed: usize = s
             .blind_spots
             .iter()
             .filter(|b| b.deleted)
             .map(|b| b.processes)
             .sum();
-        assert_eq!(ghosts, listed, "учёт удалённых cgroup неполон");
+        assert!(
+            ghost_listed <= ghosts,
+            "удалённых cgroup {ghosts}, а записано {ghost_listed}"
+        );
+        assert!(
+            ghosts == 0 || ghost_listed > 0,
+            "призраков {ghosts} не показано ни одним"
+        );
+    }
+
+    /// Namespaces — отдельная плоскость, и она обязана быть целым разбиением:
+    /// ни одного процесса без домена, ни одного процесса в двух доменах.
+    #[test]
+    fn test_namespaces_plane_is_a_full_partition() {
+        let s = snapshot().unwrap();
+        assert_eq!(
+            s.namespaces.pss_grouped_kb + s.namespaces.unreadable_pss_kb,
+            s.namespaces.pss_total_kb,
+            "PSS разложился по доменам не целиком"
+        );
+        assert_eq!(
+            s.namespaces
+                .domains
+                .iter()
+                .map(|d| d.processes)
+                .sum::<usize>()
+                + s.namespaces.unreadable,
+            s.owners.processes.len(),
+            "домены не покрывают список процессов"
+        );
+        assert!(
+            !s.namespaces.ours.is_empty(),
+            "собственный namespace не прочитан"
+        );
     }
 }

@@ -29,21 +29,27 @@ use crate::ledger::Snapshot;
 use crate::theme::{Theme, ThemeName, Tone};
 use crate::view::{self, Toned};
 
-/// Плоскости реестра. Порядок = порядок клавиш 1..5.
+/// Плоскости реестра. Порядок = порядок клавиш 1..6.
+///
+/// `Cgroup` и `Ns` разделены: в ядре это разные подсистемы, и у namespaces нет ни
+/// одного счётчика байт. Прежняя вкладка «cgroup/namespaces» смешивала их и потому
+/// показывала неправду.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plane {
     Balance,
     Processes,
     Cgroup,
+    Ns,
     Shmem,
     Caps,
 }
 
 impl Plane {
-    pub const ALL: [Plane; 5] = [
+    pub const ALL: [Plane; 6] = [
         Plane::Balance,
         Plane::Processes,
         Plane::Cgroup,
+        Plane::Ns,
         Plane::Shmem,
         Plane::Caps,
     ];
@@ -52,7 +58,8 @@ impl Plane {
         match self {
             Plane::Balance => "баланс",
             Plane::Processes => "процессы",
-            Plane::Cgroup => "cgroup/namespaces",
+            Plane::Cgroup => "cgroup",
+            Plane::Ns => "namespaces",
             Plane::Shmem => "tmpfs+shm",
             Plane::Caps => "возможности",
         }
@@ -137,6 +144,7 @@ impl App {
             Plane::Balance => view::balance_detail(&self.snap, self.sel),
             Plane::Processes => view::process_detail(&self.snap, self.sel),
             Plane::Cgroup => view::cgroup_detail(&self.snap, self.sel),
+            Plane::Ns => view::ns_detail(&self.snap, self.sel),
             Plane::Shmem => view::shmem_detail(&self.snap, self.sel),
             Plane::Caps => view::cap_detail(&self.snap, self.sel),
         }
@@ -196,7 +204,7 @@ impl App {
         self.snap = crate::ledger::snapshot()?;
         // Права и отсчёт RAM относятся к моменту действия: пересобираем движок.
         self.engine = Engine::new(&self.snap);
-        self.clamp_sel(self.grid().len());
+        self.clamp_sel(self.selectable());
         self.say(
             format!("обновлено: {} процессов", self.snap.owners.processes.len()),
             Tone::Ok,
@@ -225,9 +233,26 @@ impl App {
         match self.plane {
             Plane::Balance => view::balance_grid(&self.snap),
             Plane::Processes => view::process_grid(&self.snap, self.limit),
-            Plane::Cgroup => view::cgroup_grid(&self.snap, self.limit),
+            Plane::Cgroup => view::cgroup_grid(&self.snap),
+            Plane::Ns => view::ns_grid(&self.snap, self.limit),
             Plane::Shmem => view::shmem_grid(&self.snap),
             Plane::Caps => view::cap_grid(&self.snap),
+        }
+    }
+
+    /// Число рядов, которые **называют адресный объект**. Служебные строки грида
+    /// («ИТОГО», «…ещё N», подписи причин) рядами данных не являются: если `sel`
+    /// на них заедет, `i` и удар покажут/тронут объект, который не подсвечен.
+    /// Число обязано совпадать с тем, что адресуют `view::detail_lines` и
+    /// `control::target_for`.
+    pub fn selectable(&self) -> usize {
+        match self.plane {
+            Plane::Balance | Plane::Caps => self.grid().len(),
+            Plane::Processes => view::ranked_processes(&self.snap).len().min(self.limit),
+            // Дерево и слепые зоны рисуются целиком и подряд — ряд за рядом.
+            Plane::Cgroup => view::plane_cgroups(&self.snap).len() + self.snap.blind_spots.len(),
+            Plane::Ns => self.snap.namespaces.domains.len().min(self.limit),
+            Plane::Shmem => view::ranked_tmpfs(&self.snap).len() + self.snap.owners.sysv.len(),
         }
     }
 
@@ -278,7 +303,7 @@ impl App {
         if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
             return true;
         }
-        let rows = self.grid().len();
+        let rows = self.selectable();
         match code {
             KeyCode::Char('q') | KeyCode::Esc => true,
             KeyCode::Char('j') | KeyCode::Down => {
@@ -396,7 +421,7 @@ impl App {
                 }
                 false
             }
-            KeyCode::Char(c @ '1'..='5') => {
+            KeyCode::Char(c @ '1'..='9') => {
                 if let Some(&p) = Plane::ALL.get(c as usize - '1' as usize) {
                     self.set_plane(p);
                 }
@@ -557,8 +582,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(summary, top);
 
     let g = app.grid();
+    app.clamp_sel(app.selectable());
     let rows_total = g.len();
-    app.clamp_sel(rows_total);
+    // Счётчик позиции считается по адресным рядам: «66/66» на 64 объектах врало бы
+    // о том, сколько объектов вообще можно выбрать.
+    let data_rows = app.selectable().max(1);
     let tones = row_tones(&g);
 
     // Drill-down справа: без него строка «1234 chrome 4.2 GiB» ничего не объясняет.
@@ -598,7 +626,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         // Смещение от начала окна → абсолютный индекс строки: тон ищет выделение по
         // нему, иначе метка съедет на соседнюю строку после прокрутки.
         let tone = tone_at(2 + app.viewport + off);
-        let style = if off == app.sel {
+        // Выделение — по тому же абсолютному индексу ряда данных: `off` один и тот же
+        // в каждом окне, и сравнение его с `sel` после прокрутки подсветило бы не тот
+        // ряд (или не подсветило бы ничего), а именно подсвеченный ряд бьёт `control`.
+        let style = if app.viewport + off == app.sel {
             th.selected(tone)
         } else {
             th.style(tone)
@@ -667,7 +698,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         Style::default().fg(th.title),
     ));
     spans.push(Span::styled(
-        format!(" · {}/{} · ", app.sel + 1, rows_total),
+        format!(" · {}/{} · ", app.sel + 1, data_rows),
         muted,
     ));
     spans.push(Span::styled(app.status.clone(), th.style(app.status_tone)));
@@ -766,7 +797,7 @@ mod tests {
     use super::*;
     use crate::view::fixture::snapshot;
     use ratatui::backend::TestBackend;
-    use ratatui::style::Color;
+    use ratatui::style::{Color, Modifier};
 
     fn app() -> App {
         App::new(snapshot())
@@ -802,8 +833,12 @@ mod tests {
             "активная плоскость подсвечена:\n{text}"
         );
         assert!(
-            text.contains("cgroup/namespaces"),
-            "плоскость namespaces доступна:\n{text}"
+            text.contains("cgroup") && text.contains("namespaces"),
+            "две разные плоскости, а не одна «cgroup/namespaces»:\n{text}"
+        );
+        assert!(
+            !text.contains("cgroup/namespaces"),
+            "старая смешанная метка недопустима:\n{text}"
         );
     }
 
@@ -824,7 +859,7 @@ mod tests {
     fn test_keys_navigate_and_quit() {
         let mut a = app();
         a.set_plane(Plane::Processes);
-        let rows = a.grid().len();
+        let rows = a.selectable();
         assert!(rows > 5);
         assert!(!a.on_key(KeyCode::Char('j'), KeyModifiers::NONE));
         assert_eq!(a.sel, 1);
@@ -840,6 +875,56 @@ mod tests {
         );
     }
 
+    /// Подсвеченный ряд и объект подробностей/удара обязаны быть одним и тем же
+    /// объектом: «ИТОГО» и «…ещё N» — не ряды данных, и `sel` на них заезжать
+    /// не имеет права (иначе `i` покажет чужой cgroup, а удар ударит не по нему).
+    #[test]
+    fn test_selection_never_lands_on_a_service_row() {
+        let mut a = app();
+        for plane in Plane::ALL {
+            a.set_plane(plane);
+            let n = a.selectable();
+            assert!(n > 0, "{plane:?}: ни одного адресного ряда");
+            assert!(
+                n <= a.grid().len(),
+                "{plane:?}: адресных рядов {n} больше, чем нарисовано {}",
+                a.grid().len()
+            );
+            a.on_key(KeyCode::Char('G'), KeyModifiers::NONE);
+            assert!(a.sel < n, "{plane:?}: sel {} за данными ({n})", a.sel);
+            let d = a.detail_lines();
+            let texts: Vec<String> = d.iter().map(|t| t.text.clone()).collect();
+            assert!(
+                !texts.iter().any(|t| t == "нет строки"),
+                "{plane:?}: sel {} указывает за конец данных: {texts:?}",
+                a.sel
+            );
+        }
+    }
+
+    /// Дерево cgroup рисуется целиком и рядом со слепыми зонами, поэтому адрес
+    /// «последний ряд» обязан попадать в слепую зону, а не в служебную строку.
+    #[test]
+    fn test_cgroup_selection_addresses_blind_spots_after_the_tree() {
+        let mut a = app();
+        a.set_plane(Plane::Cgroup);
+        let tree = view::plane_cgroups(&a.snap).len();
+        let blind = a.snap.blind_spots.len();
+        assert_eq!(
+            a.selectable(),
+            tree + blind,
+            "адресация = дерево + слепые зоны"
+        );
+        a.sel = tree;
+        let texts: Vec<String> = a.detail_lines().iter().map(|t| t.text.clone()).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("СЛЕПАЯ") || t.contains("слеп")),
+            "первый ряд после дерева — слепая зона: {texts:?}"
+        );
+    }
+
     #[test]
     fn test_plane_cycling_wraps_and_hotkeys_work() {
         let mut a = app();
@@ -849,9 +934,17 @@ mod tests {
         a.cycle_plane(false);
         assert_eq!(a.plane, Plane::Balance);
         a.on_key(KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(a.plane, Plane::Ns, "cgroup и namespaces — разные плоскости");
+        a.on_key(KeyCode::Char('5'), KeyModifiers::NONE);
         assert_eq!(a.plane, Plane::Shmem);
+        a.on_key(KeyCode::Char('6'), KeyModifiers::NONE);
+        assert_eq!(
+            a.plane,
+            Plane::Caps,
+            "шестая плоскость — последней клавишей"
+        );
         a.on_key(KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(a.plane, Plane::Caps);
+        assert_eq!(a.plane, Plane::Balance);
     }
 
     #[test]
@@ -1225,7 +1318,7 @@ mod tests {
     /// свою строку, а это ровно то, чего не должно быть в честном интерфейсе.
     #[test]
     fn test_row_lines_and_tones_stay_aligned() {
-        let g = view::cgroup_grid(&snapshot(), 60);
+        let g = view::cgroup_grid(&snapshot());
         let lines = row_lines(&g, 80);
         let tones = row_tones(&g);
         assert_eq!(lines.len(), tones.len(), "строки и тона по counts");
@@ -1274,6 +1367,39 @@ mod tests {
         );
         a.on_key(KeyCode::Char('d'), KeyModifiers::NONE);
         assert_eq!(a.status_tone, Tone::Muted);
+    }
+
+    /// Строки, которые тема пометила как выделенные. Проверка идёт по атрибуту
+    /// символа, а не по тексту: именно подсвеченный ряд называют `i` и `control`.
+    fn highlighted_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let frame = term.draw(|f| draw(f, app)).unwrap();
+        let cells = frame.buffer.content();
+        (0..h as usize)
+            .map(|y| &cells[y * w as usize..(y + 1) * w as usize])
+            .filter(|row| row.iter().any(|c| c.modifier.contains(Modifier::REVERSED)))
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect()
+    }
+
+    /// Подсветка обязана ехать со своим рядом данных. `off` — смещение в окне,
+    /// `sel` — абсолютный индекс: после первой страницы экрана сравнение их
+    /// теряло выделение совсем, а «подсвечено не то» ударило бы не по тому объекту.
+    #[test]
+    fn test_highlight_follows_the_selected_row_after_scrolling() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        a.jump_sel(true, a.selectable());
+        assert!(a.viewport > 0, "нужна прокрутка, иначе проверка пуста");
+        let g = a.grid();
+        let want = row_lines(&g, 108)[2 + a.sel].trim_end().to_string();
+        let marked = highlighted_rows(&mut a, 110, 16);
+        assert!(
+            marked.iter().any(|l| l.contains(want.trim_end())),
+            "sel={} окно {} — подсвечено не то: want=«{want}» got={marked:?}",
+            a.sel,
+            a.viewport
+        );
     }
 
     /// Прокрутка обязана довести выбранную строку до экрана: выделение строки,

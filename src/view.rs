@@ -7,7 +7,7 @@
 //! «НЕ УЧТЕНО» можно покрасить только найдя подстроку, смысл строки уже потерян.
 //! Числа нигде не округляются «в пользу картины»: `unaccounted` — отдельная строка.
 
-use crate::ledger::Snapshot;
+use crate::ledger::{cgroup, namespaces, Snapshot};
 use crate::theme::Tone;
 
 /// Строка данных и её смысл. Тон — не украшение: по нему TUI отличает
@@ -377,65 +377,272 @@ pub fn process_grid(s: &Snapshot, limit: usize) -> Grid {
     g
 }
 
-/// cgroup — плоскость namespaces: то, чего нет в `/proc`.
-pub fn cgroup_grid(s: &Snapshot, limit: usize) -> Grid {
-    let mut cs: Vec<_> = s
-        .owners
-        .cgroups
-        .iter()
-        .filter(|c| c.current_kb > 0)
-        .collect();
-    cs.sort_by_key(|c| std::cmp::Reverse(c.current_kb));
-    let mut g = Grid::new(&["cgroup", "current", "anon", "file", "shmem", "slab"]);
-    for c in cs.iter().take(limit) {
+/// cgroup — плоскость **учёта** памяти и единственный объект управления. К
+/// namespaces отношения не имеет: там нет ни одного счётчика байт (`ns_grid`).
+///
+/// `current` иерархичен (`memory.current` = поддерево), поэтому складывать его по
+/// строкам разных уровней нельзя — для этого есть аддитивная колонка «своё».
+///
+/// Ни один cgroup и ни одна слепая зона не сворачиваются в «…ещё N»: `sel` обязан
+/// указывать ровно на тот ряд, который подсвечен, иначе `i` и удар назовут объект,
+/// которого на экране нет. Прокрутка для этого и существует.
+pub fn cgroup_grid(s: &Snapshot) -> Grid {
+    let cs = plane_cgroups(s);
+    // Колонки: «своё» — то, что cgroup держит сам, «поддерево» — memory.current.
+    let mut g = Grid::new(&[
+        "cgroup",
+        "своё",
+        "поддерево",
+        "anon",
+        "файлы",
+        "shmem",
+        "участники",
+    ]);
+    let empty = || vec![String::new(); 4];
+    for c in cs.iter() {
+        let procs = if c.procs.is_empty() {
+            String::new()
+        } else if c.hidden_procs > 0 {
+            format!("{}+{} скрыто", c.procs.len(), c.hidden_procs)
+        } else {
+            c.procs.len().to_string()
+        };
+        let tone = if !c.has_current {
+            Tone::Blind
+        } else if c.hidden_procs > 0 {
+            Tone::Unaccounted
+        } else if c.own_mismatch {
+            Tone::Warn
+        } else {
+            Tone::Text
+        };
+        let (own, current) = if c.has_current {
+            (hum_u(c.own_kb), hum_u(c.current_kb))
+        } else {
+            ("?".into(), "?".into())
+        };
         g.push(
             vec![
-                c.path.replace("/sys/fs/cgroup", ""),
-                hum_u(c.current_kb),
+                c.path.replace(cgroup::MOUNT, ""),
+                own,
+                current,
                 hum_u(c.anon_kb),
                 hum_u(c.file_kb),
                 hum_u(c.shmem_kb),
-                hum_u(c.slab_kb),
+                procs,
             ],
-            Tone::Text,
+            tone,
         );
     }
-    let hidden = cs.len().saturating_sub(limit);
-    if hidden > 0 {
-        let rest: u64 = cs.iter().skip(limit).map(|c| c.current_kb).sum();
-        g.push(
-            vec![
-                format!("…ещё {hidden}"),
-                hum_u(rest),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ],
-            Tone::Muted,
-        );
+    // Суммируем только аддитивную колонку: «поддерево» через уровень посчитало бы
+    // одну память столько раз, сколько предков у неё в пути.
+    let own_total: u64 = cs.iter().map(|c| c.own_kb).sum();
+    let mismatch = cs.iter().filter(|c| c.own_mismatch).count();
+    let hidden_procs: usize = cs.iter().map(|c| c.hidden_procs).sum();
+    let mut total = vec![
+        "ИТОГО «своё» (аддитивно)".into(),
+        hum_u(own_total),
+        format!("{} cgroup", cs.len()),
+    ];
+    total.extend(empty());
+    g.push(total, Tone::Header);
+    if hidden_procs > 0 || mismatch > 0 {
+        let mut row = vec![
+            format!(
+                "! участников не видно в нашем pid namespace: {hidden_procs} · расход «своё» у {mismatch}"
+            ),
+            "?".into(),
+        ];
+        row.extend(empty());
+        row.push(String::new());
+        g.push(row, Tone::Blind);
     }
-    // Отдельная итоговая строка: память этих cgroup в балансе есть, а измерить их
-    // нашему namespace нечем. «? » под `current` — честное «неизмеримо», не ноль.
-    if !s.blind_spots.is_empty() {
-        let pss: u64 = s.blind_spots.iter().map(|b| b.pss_kb).sum();
-        let procs: usize = s.blind_spots.iter().map(|b| b.processes).sum();
-        g.push(
-            vec![
-                format!(
-                    "! СЛЕПАЯ ЗОНА · {} cgroup · {} proc · PSS {}",
-                    s.blind_spots.len(),
-                    procs,
-                    hum_u(pss)
-                ),
+    // Каждая слепая зона — отдельной строкой и сразу за данными: у неё нет файла,
+    // поэтому и действия нет, но адресат обязан быть назван.
+    for b in s.blind_spots.iter() {
+        let mut row = vec![
+            format!(
+                "! СЛЕПАЯ ЗОНА · {} · {}{}",
+                b.reason.label(),
+                b.processes,
+                if b.unmeasured > 0 {
+                    format!(" ({} не измерено)", b.unmeasured)
+                } else {
+                    String::new()
+                }
+            ),
+            "?".into(),
+            // Ноль здесь означал бы «бесплатно», а не «неизвестно».
+            if b.pss_kb == 0 && b.unmeasured > 0 {
+                "не измерено".into()
+            } else {
+                format!("PSS {}", hum_u(b.pss_kb))
+            },
+        ];
+        row.extend(empty());
+        g.push(row, Tone::Blind);
+    }
+    // «?» без причины глаз читает как ноль, поэтому каждую причину — своей строкой.
+    let no_mem: Vec<&cgroup::CgroupMem> = cs.iter().copied().filter(|c| !c.has_current).collect();
+    if !no_mem.is_empty() {
+        let mut reasons: Vec<(&'static str, usize)> = Vec::new();
+        for c in &no_mem {
+            let label = c
+                .mem_missing
+                .map(cgroup::MemMissing::label)
+                .unwrap_or("причина не определена");
+            match reasons.iter_mut().find(|(l, _)| *l == label) {
+                Some((_, n)) => *n += 1,
+                None => reasons.push((label, 1)),
+            }
+        }
+        for (label, n) in reasons {
+            let mut row = vec![
+                format!("! нет memory.current у {n} cgroup: {label}"),
                 "?".into(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ],
-            Tone::Blind,
-        );
+            ];
+            row.extend(empty());
+            row.push(String::new());
+            g.push(row, Tone::Blind);
+        }
+    }
+    let mut scope = vec![
+        "anon/файлы/shmem — иерархически, вместе с поддеревом; «своё» — только узел".into(),
+        String::new(),
+        String::new(),
+    ];
+    scope.extend(empty());
+    g.push(scope, Tone::Muted);
+    g
+}
+
+/// Домены изоляции (nsfs) — **видимость**, а не память. PSS здесь разрез по мирам,
+/// второе слагаемое баланса из него не получается.
+pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
+    let mut g = Grid::new(&["домен namespace", "PSS", "proc", "uid", "cgroup"]);
+    let empty = || vec![String::new(); 4];
+    for d in s.namespaces.domains.iter().take(limit) {
+        let who = if d.ours {
+            "◆ наш"
+        } else if d.differs.is_empty() {
+            "?"
+        } else {
+            "≠"
+        };
+        let mut row = vec![
+            format!(
+                "{who} {} · {} · inode {}",
+                d.leader_name,
+                if d.ours {
+                    "совпадает с нашим".to_string()
+                } else {
+                    format!(
+                        "отличается: {}",
+                        if d.differs.is_empty() {
+                            "—".into()
+                        } else {
+                            d.differs.join(",")
+                        }
+                    )
+                },
+                d.leader
+            ),
+            hum_u(d.pss_kb),
+            if d.unmeasured > 0 {
+                format!("{}+{} не измерено", d.processes, d.unmeasured)
+            } else {
+                d.processes.to_string()
+            },
+            d.uid.to_string(),
+        ];
+        row.push(match &d.cgroup {
+            Some(c) => c.replace(cgroup::MOUNT, ""),
+            None => "? нет в cgroup.procs".into(),
+        });
+        let tone = if d.ours {
+            Tone::Ok
+        } else if d.cgroup.is_none() {
+            Tone::Blind
+        } else if d.unmeasured > 0 {
+            Tone::Unaccounted
+        } else {
+            Tone::Text
+        };
+        g.push(row, tone);
+    }
+    let rest = s.namespaces.domains.len().saturating_sub(limit);
+    if rest > 0 {
+        let mut row = vec![
+            format!("…ещё {rest} доменов"),
+            hum_u(
+                s.namespaces
+                    .domains
+                    .iter()
+                    .skip(limit)
+                    .map(|d| d.pss_kb)
+                    .sum(),
+            ),
+        ];
+        row.extend(empty());
+        g.push(row, Tone::Muted);
+    }
+    if s.namespaces.unreadable > 0 {
+        // Причина важнее числа: «исчез» — норма неатомарного обхода /proc, а «нет
+        // доступа» — настоящая дыра видимости, и путать их нельзя.
+        let why: Vec<String> = s
+            .namespaces
+            .blind
+            .iter()
+            .map(|(k, n)| format!("{} {n}", k.label()))
+            .collect();
+        let un = s.namespaces.unreadable_unmeasured;
+        let pss = if un == s.namespaces.unreadable {
+            "не измерено".to_string()
+        } else if un > 0 {
+            format!("{} минимум", hum_u(s.namespaces.unreadable_pss_kb))
+        } else {
+            hum_u(s.namespaces.unreadable_pss_kb)
+        };
+        let mut row = vec![format!(
+            "! namespace не прочитан · {} proc{}",
+            s.namespaces.unreadable,
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", why.join(" · "))
+            }
+        )];
+        let tone = if s
+            .namespaces
+            .blind
+            .iter()
+            .any(|(k, _)| *k != namespaces::NsBlind::Gone)
+        {
+            Tone::Blind
+        } else {
+            Tone::Muted
+        };
+        row.push(pss);
+        row.extend(empty());
+        g.push(row, tone);
+    }
+    let mut total = vec![
+        format!(
+            "PSS-разрез по доменам (не слагаемое баланса) · {} доменов",
+            s.namespaces.domains.len()
+        ),
+        hum_u(s.namespaces.pss_grouped_kb),
+    ];
+    total.extend(empty());
+    g.push(total, Tone::Header);
+    let dark: usize = s.namespaces.domains.iter().map(|d| d.unmeasured).sum();
+    if dark > 0 {
+        let mut row = vec![
+            format!("! PSS доменов — нижняя граница: {dark} proc не отдали smaps_rollup"),
+            "?".into(),
+        ];
+        row.extend(empty());
+        g.push(row, Tone::Unaccounted);
     }
     g
 }
@@ -646,86 +853,247 @@ pub fn process_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
 }
 
 pub fn cgroup_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
-    let mut cs: Vec<_> = s
-        .owners
-        .cgroups
-        .iter()
-        .filter(|c| c.current_kb > 0)
-        .collect();
-    cs.sort_by_key(|c| std::cmp::Reverse(c.current_kb));
+    let cs = plane_cgroups(s);
     let Some(c) = cs.get(sel) else {
-        // Последняя строка плоскости — итоговая «СЛЕПАЯ ЗОНА»: перечисляем адресатов,
-        // которых не видно. Действия на них нет и быть не может — файла нет.
+        // За рядами дерева — слепые зоны: ряд за рядом, чтобы адресат был назван.
         if s.blind_spots.is_empty() {
             return vec![Toned::new("нет строки", Tone::Muted)];
         }
-        let total: u64 = s.blind_spots.iter().map(|b| b.pss_kb).sum();
-        let mut out = vec![
-            Toned::new(
-                format!(
-                    "СЛЕПАЯ ЗОНА namespaces: {} cgroup, суммарно PSS {}",
-                    s.blind_spots.len(),
-                    hum_u(total)
-                ),
-                Tone::Blind,
-            ),
-            Toned::new(
-                "cgroup недоступен нашему cgroup namespace: ни memory.current, ни cgroup.kill",
-                Tone::Blind,
-            ),
-        ];
-        for b in s.blind_spots.iter().take(12) {
-            out.push(Toned::new(
-                format!(
-                    "  ↳ {} — {} proc, PSS {}{}",
-                    b.path,
-                    b.processes,
-                    hum_u(b.pss_kb),
-                    if b.deleted {
-                        " · cgroup уже удалён"
-                    } else {
-                        ""
-                    }
-                ),
-                Tone::Blind,
-            ));
-        }
-        if s.blind_spots.len() > 12 {
-            out.push(Toned::new(
-                format!("  ↳ …ещё {}", s.blind_spots.len() - 12),
-                Tone::Muted,
-            ));
-        }
-        return out;
+        let Some(b) = s.blind_spots.get(sel - cs.len()) else {
+            return vec![Toned::new("нет строки", Tone::Muted)];
+        };
+        return ns_blind_detail(b);
     };
-    let mut out = vec![
-        Toned::new(c.path.clone(), Tone::Text),
-        Toned::new(
+    let mut out = vec![Toned::new(c.path.clone(), Tone::Header)];
+    if !c.has_current {
+        let reason = c
+            .mem_missing
+            .map(cgroup::MemMissing::label)
+            .unwrap_or("причина не определена");
+        out.push(Toned::new(
+            format!("memory.current нет: {reason}"),
+            Tone::Blind,
+        ));
+        if let Some(p) = cgroup::parent_path(&c.path) {
+            out.push(Toned::new(format!("родитель: {p}"), Tone::Muted));
+        }
+        out.push(Toned::new(
+            "это не ноль: если контроллер не делегирован, память участников считается родителем и в балансе уже учтена",
+            Tone::Muted,
+        ));
+        return out;
+    }
+    {
+        out.push(Toned::new(
             format!(
-                "current {} = anon {} + file {} (из них shmem {}) + slab {}",
+                "поддерево {} · своё {} · depth {}",
                 hum_u(c.current_kb),
+                hum_u(c.own_kb),
+                c.depth
+            ),
+            Tone::Text,
+        ));
+        out.push(Toned::new(
+            format!(
+                "  ↳ anon {} + file {} (из них shmem {}) + slab {} — всё это уже включает детей",
                 hum_u(c.anon_kb),
                 hum_u(c.file_kb),
                 hum_u(c.shmem_kb),
                 hum_u(c.slab_kb)
             ),
-            Tone::Text,
+            Tone::Muted,
+        ));
+        if c.own_mismatch {
+            out.push(Toned::new(
+                "  ↳ дети весят больше, чем `current`: дерево изменилось между чтениями — колонка «своё» на этом уровне врёт",
+                Tone::Warn,
+            ));
+        }
+    }
+    let shown = c.procs.len();
+    out.push(Toned::new(
+        format!(
+            "участники: {} видно из нашего pid namespace, {} нарисованы нулём",
+            shown, c.hidden_procs
         ),
-    ];
+        if c.hidden_procs > 0 {
+            Tone::Blind
+        } else {
+            Tone::Text
+        },
+    ));
+    for pid in c.procs.iter().take(12) {
+        let name = s
+            .owners
+            .processes
+            .iter()
+            .find(|p| p.pid == *pid)
+            .map(|p| p.name.as_str())
+            .unwrap_or("?");
+        out.push(Toned::new(format!("  · pid {pid} {name}"), Tone::Text));
+    }
+    if shown > 12 {
+        out.push(Toned::new(format!("  · …ещё {}", shown - 12), Tone::Muted));
+    }
+    if c.hidden_procs > 0 {
+        out.push(Toned::new(
+            format!(
+                "  ↳ {} процессов не видно в нашем /proc: ядро рисует в cgroup.procs нуль. Память этого cgroup измерена и в балансе учтена — потеряны не байты, а имена",
+                c.hidden_procs
+            ),
+            Tone::Blind,
+        ));
+    }
     if c.shmem_kb > 0 {
         out.push(Toned::new(
             format!(
-                "  ↳ shmem {} — файлы tmpfs этого контейнера; их не видно в нашем /proc/mounts",
+                "  ↳ shmem {} — файлы tmpfs этого контейнера; в нашем /proc/mounts их нет",
                 hum_u(c.shmem_kb)
             ),
             Tone::Warn,
         ));
     }
-    // Процессы чужого pid namespace здесь не перечислимы — это и есть причина,
-    // по которой существует cgroup-плоскость.
+    out
+}
+
+/// Drill-down слепой зоны: почему именно мы не можем её измерить и назвать.
+fn ns_blind_detail(b: &cgroup::BlindSpot) -> Vec<Toned> {
+    let mut out = vec![
+        Toned::new(format!("СЛЕПАЯ ЗОНА · {}", b.reason.label()), Tone::Blind),
+        Toned::new(
+            format!(
+                "{} proc · {} — оценка по процессам, измерить такой cgroup нечем",
+                b.processes,
+                if b.pss_kb == 0 && b.unmeasured > 0 {
+                    "PSS неизвестен".into()
+                } else {
+                    format!("PSS {} минимум", hum_u(b.pss_kb))
+                }
+            ),
+            Tone::Blind,
+        ),
+        Toned::new(
+            format!(
+                "из `{} proc` не прочитан `smaps_rollup` у {} — PSS их неизвестен, а не равен нулю",
+                b.processes, b.unmeasured
+            ),
+            Tone::Muted,
+        ),
+    ];
+    if b.drawn != b.path {
+        out.push(Toned::new(
+            format!(
+                "процессы рисуют себе `{}` — путь от корня их cgroup namespace",
+                b.drawn
+            ),
+            Tone::Muted,
+        ));
+        out.push(Toned::new(
+            format!("от нашего якоря это разворачивается в {}", b.path),
+            Tone::Muted,
+        ));
+    } else {
+        out.push(Toned::new(
+            format!("путь как нарисован: {}", b.path),
+            Tone::Muted,
+        ));
+    }
+    if b.deleted {
+        out.push(Toned::new(
+            "cgroup удалён: dentry нет, память держат процессы. В `du` и в дереве их нет вовсе",
+            Tone::Bad,
+        ));
+    }
     out.push(Toned::new(
-        "  ↳ процессы могут быть невидимы в /proc (чужой pid namespace)",
-        Tone::Blind,
+        "действия на слепой зоне нет: ни файла `cgroup.kill`, ни `memory.reclaim`. Удар только по процессам (плоскость «процессы»)",
+        Tone::Muted,
+    ));
+    out
+}
+
+/// Drill-down домена namespace: чем именно он отличается от нашего мира.
+pub fn ns_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
+    let Some(d) = s.namespaces.domains.get(sel) else {
+        return vec![Toned::new(
+            if s.namespaces.unreadable > 0 {
+                "ряд за доменами — процессы с нечитаемым namespace: ни домена, ни удара"
+            } else {
+                "нет строки"
+            },
+            Tone::Muted,
+        )];
+    };
+    let mut out = vec![
+        Toned::new(
+            format!(
+                "{}домен {} процессов · лидер pid {} ({}) · uid {}",
+                if d.ours { "НАШ " } else { "" },
+                d.processes,
+                d.leader,
+                d.leader_name,
+                d.uid
+            ),
+            if d.ours { Tone::Ok } else { Tone::Header },
+        ),
+        Toned::new(
+            format!(
+                "PSS {} — это разрез по видимости, второе слагаемое баланса из него не делается",
+                hum_u(d.pss_kb)
+            ),
+            Tone::Muted,
+        ),
+        Toned::new(
+            format!(
+                "память charge'ится в {} — за изоляцию отвечает не cgroup",
+                match &d.cgroup {
+                    Some(c) => c.clone(),
+                    None => "cgroup, которого мы не видим в cgroup.procs".into(),
+                }
+            ),
+            Tone::Text,
+        ),
+    ];
+    if d.differs.is_empty() {
+        out.push(Toned::new(
+            "namespace совпадает с нашим: изоляции нет, различаются только cgroup",
+            Tone::Ok,
+        ));
+    } else {
+        out.push(Toned::new(
+            format!("отличается от нашего по: {}", d.differs.join(", ")),
+            Tone::Warn,
+        ));
+        for &(kind, ino) in &d.handles {
+            match namespaces::inode(&s.namespaces.ours, kind) {
+                Some(our) if our != ino => out.push(Toned::new(
+                    format!("  · {kind}: наш [{our}] ≠ [{ino}]"),
+                    Tone::Warn,
+                )),
+                Some(_) => out.push(Toned::new(
+                    format!("  · {kind}: [{ino}] общий"),
+                    Tone::Muted,
+                )),
+                None => out.push(Toned::new(format!("  · {kind}: [{ino}]"), Tone::Muted)),
+            }
+        }
+    }
+    let pids = d.pids.len();
+    for pid in d.pids.iter().take(16) {
+        let name = s
+            .owners
+            .processes
+            .iter()
+            .find(|p| p.pid == *pid)
+            .map(|p| p.name.as_str())
+            .unwrap_or("?");
+        out.push(Toned::new(format!("  · pid {pid} {name}"), Tone::Text));
+    }
+    if pids > 16 {
+        out.push(Toned::new(format!("  · …ещё {}", pids - 16), Tone::Muted));
+    }
+    out.push(Toned::new(
+        "удара по домену нет: namespace нельзя ни убить, ни почистить — только его процессы и cgroup",
+        Tone::Muted,
     ));
     out
 }
@@ -868,16 +1236,11 @@ pub fn ranked_processes(s: &Snapshot) -> Vec<&crate::ledger::processes::ProcMem>
     v
 }
 
-/// cgroup по убыванию `memory.current` — тот же порядок в сетке, drill-down и целях.
-pub fn ranked_cgroups(s: &Snapshot) -> Vec<&crate::ledger::cgroup::CgroupMem> {
-    let mut v: Vec<_> = s
-        .owners
-        .cgroups
-        .iter()
-        .filter(|c| c.current_kb > 0)
-        .collect();
-    v.sort_by_key(|c| std::cmp::Reverse(c.current_kb));
-    v
+/// Ряды плоскости cgroup: порядок дерева (родитель раньше ребёнка), а не по размеру.
+/// Тот же порядок в сетке, drill-down и целях. Корень без `memory.current` — не ряд:
+/// его память равна сумме детей и показала бы каждую байту дважды.
+pub fn plane_cgroups(s: &Snapshot) -> Vec<&crate::ledger::cgroup::CgroupMem> {
+    s.owners.cgroups.iter().filter(|c| c.depth > 0).collect()
 }
 
 /// tmpfs по убыванию занятого — порядок для сетки, drill-down и целей.
@@ -891,11 +1254,53 @@ pub fn ranked_tmpfs(s: &Snapshot) -> Vec<&crate::ledger::tmpfs::TmpfsMount> {
 #[cfg(test)]
 pub(crate) mod fixture {
     use crate::ledger::{
-        cgroup, kernel, measure, meminfo, processes, risk, tmpfs, Availability, Owners, Snapshot,
+        cgroup, kernel, measure, meminfo, namespaces, processes, risk, tmpfs, Availability, Owners,
+        Snapshot,
     };
 
     pub const MIB: u64 = 1024;
     const GIB: u64 = 1024 * MIB;
+
+    fn proc(i: u32) -> processes::ProcMem {
+        // pid 8 — чужой uid: ни namespace, ни `smaps_rollup`. pid 11 — в нашем мире,
+        // но `smaps_rollup` не отдан: ровно та ситуация, где «0» был бы ложью, и
+        // потому у нечитаемого процесса PSS обязан быть нулём в исходных данных.
+        let dark = i == 7 || i == 10;
+        processes::ProcMem {
+            pid: i + 1,
+            name: format!("p{i}"),
+            exe: "/bin/x".into(),
+            pss_kb: if dark { 0 } else { u64::from(i) * MIB },
+            uss_kb: 0,
+            rss_kb: 0,
+            swap_kb: 0,
+            // pid 3 запущен от nobody — как bwrap c --disable-userns.
+            uid: if i == 3 { 65534 } else { 1000 },
+            cgroup: "/user.slice/container".into(),
+            shm_holders: (i == 9)
+                .then(|| "/dev/shm/blob".to_string())
+                .into_iter()
+                .collect(),
+            deleted_holders: (i == 9)
+                .then(|| "/dev/shm/ghost".to_string())
+                .into_iter()
+                .collect(),
+            unreadable_reason: dark.then(|| "EACCES".to_string()),
+        }
+    }
+
+    /// (pids, PSS) по предикату — домены фикстуры обязаны складываться в те же
+    /// байты, что и список процессов, иначе сама фикстура нарушала бы инвариант.
+    fn part(
+        procs: &[processes::ProcMem],
+        want: impl Fn(&processes::ProcMem) -> bool,
+    ) -> (Vec<u32>, u64) {
+        let hit: Vec<&processes::ProcMem> = procs.iter().filter(|p| want(p)).collect();
+        (
+            hit.iter().map(|p| p.pid).collect(),
+            hit.iter().map(|p| p.pss_kb).sum(),
+        )
+    }
 
     /// 8 GiB всего, 1 GiB свободно ⇒ used 7 GiB; посчитано 6 GiB ⇒ остаток ровно 1 GiB.
     pub fn snapshot() -> Snapshot {
@@ -909,39 +1314,140 @@ pub(crate) mod fixture {
             700 * MIB,
             100 * MIB,
         ));
+        let procs: Vec<processes::ProcMem> = (0..60u32).map(proc).collect();
+        // Три мира: наш, чужой (pid 3) и нечитаемый (pid 7 — ни namespace, ни smaps).
+        // pid 11 живёт в нашем мире, но smaps не отдал: он домен, а не слепая зона.
+        let dark = 11u32;
+        let (foreign_pids, foreign_pss) = part(&procs, |p| p.pid == 3);
+        let (blind_pids, blind_pss) =
+            part(&procs, |p| p.unreadable_reason.is_some() && p.pid != dark);
+        let (our_pids, our_pss) = part(&procs, |p| {
+            p.pid != 3 && (p.unreadable_reason.is_none() || p.pid == dark)
+        });
+        let our_unmeasured = procs
+            .iter()
+            .filter(|p| p.pid != 3 && p.unreadable_reason.is_some() && p.pid == dark)
+            .count();
+        let container = "/sys/fs/cgroup/user.slice/container".to_string();
+        let unpriv = format!("{container}/unpriv");
+        let hidden = 5usize;
+        let (n_our, n_foreign) = (our_pids.len(), foreign_pids.len());
+        let our_domain = namespaces::NsDomain {
+            ids: vec![11, 12, 13],
+            handles: vec![("mnt", 11), ("pid", 12), ("user", 13)],
+            pids: our_pids,
+            processes: n_our,
+            pss_kb: our_pss,
+            unmeasured: our_unmeasured,
+            leader: 1,
+            leader_name: "p0".into(),
+            uid: 1000,
+            ours: true,
+            differs: vec![],
+            cgroup: Some(container.clone()),
+        };
+        let foreign_domain = namespaces::NsDomain {
+            ids: vec![21, 22, 23],
+            handles: vec![("mnt", 21), ("pid", 22), ("user", 23)],
+            pids: foreign_pids,
+            processes: n_foreign,
+            pss_kb: foreign_pss,
+            unmeasured: 0,
+            leader: 3,
+            leader_name: "p2".into(),
+            uid: 65534,
+            ours: false,
+            differs: vec!["mnt", "pid", "user"],
+            cgroup: Some(container.clone()),
+        };
+        let ns = namespaces::Report {
+            ours: vec![("mnt", 11), ("pid", 12), ("user", 13)],
+            init: vec![("mnt", 11), ("pid", 12), ("user", 13)],
+            we_are_contained: false,
+            domains: vec![our_domain, foreign_domain],
+            unreadable: blind_pids.len(),
+            unreadable_pss_kb: blind_pss,
+            // Все нечитаемые в фикстуре не отдали и `smaps_rollup`, поэтому их PSS
+            // не «0», а «неизвестно» — ровно то, что обязан показать грид.
+            unreadable_unmeasured: blind_pids.len(),
+            blind: vec![(namespaces::NsBlind::Denied, blind_pids.len())],
+            pss_total_kb: procs.iter().map(|p| p.pss_kb).sum(),
+            pss_grouped_kb: our_pss + foreign_pss,
+            distinct: vec![("mnt", 2), ("pid", 2), ("user", 2)],
+            invisible_in_cgroups: hidden,
+        };
         Snapshot {
             balance: measure(&mi),
             slices: kernel::slices(&mi),
             owners: Owners {
-                processes: (0..60u32)
-                    .map(|i| processes::ProcMem {
-                        pid: i + 1,
-                        name: format!("p{i}"),
-                        exe: "/bin/x".into(),
-                        pss_kb: u64::from(i) * MIB,
-                        uss_kb: 0,
-                        rss_kb: 0,
-                        swap_kb: 0,
-                        cgroup: "/user.slice/container".into(),
-                        shm_holders: (i == 9)
-                            .then(|| "/dev/shm/blob".to_string())
-                            .into_iter()
-                            .collect(),
-                        deleted_holders: (i == 9)
-                            .then(|| "/dev/shm/ghost".to_string())
-                            .into_iter()
-                            .collect(),
-                        unreadable_reason: (i == 7).then(|| "EACCES".to_string()),
-                    })
-                    .collect(),
-                cgroups: vec![cgroup::CgroupMem {
-                    path: "/sys/fs/cgroup/user.slice/container".into(),
-                    current_kb: 512 * MIB,
-                    anon_kb: 500 * MIB,
-                    file_kb: 12 * MIB,
-                    shmem_kb: 12 * MIB,
-                    slab_kb: 0,
-                }],
+                processes: procs,
+                cgroups: vec![
+                    // Корень иерархии: memory.current у него не бывает — ряд обязан
+                    // показать «?», а не 0, и не попасть в аддитивный итог.
+                    cgroup::CgroupMem {
+                        path: cgroup::MOUNT.into(),
+                        depth: 0,
+                        has_current: false,
+                        mem_missing: Some(cgroup::MemMissing::Root),
+                        current_kb: 0,
+                        anon_kb: 0,
+                        file_kb: 0,
+                        shmem_kb: 0,
+                        slab_kb: 0,
+                        own_kb: 0,
+                        own_mismatch: false,
+                        procs: vec![1],
+                        hidden_procs: 0,
+                    },
+                    cgroup::CgroupMem {
+                        path: "/sys/fs/cgroup/user.slice".into(),
+                        depth: 1,
+                        has_current: true,
+                        mem_missing: None,
+                        current_kb: 600 * MIB,
+                        anon_kb: 530 * MIB,
+                        file_kb: 70 * MIB,
+                        shmem_kb: 12 * MIB,
+                        slab_kb: 0,
+                        own_kb: 88 * MIB,
+                        own_mismatch: false,
+                        procs: Vec::new(),
+                        hidden_procs: 0,
+                    },
+                    cgroup::CgroupMem {
+                        path: container,
+                        depth: 2,
+                        has_current: true,
+                        mem_missing: None,
+                        current_kb: 512 * MIB,
+                        anon_kb: 500 * MIB,
+                        file_kb: 12 * MIB,
+                        shmem_kb: 12 * MIB,
+                        slab_kb: 0,
+                        own_kb: 512 * MIB,
+                        own_mismatch: false,
+                        procs: vec![1, 2, 3],
+                        hidden_procs: hidden,
+                    },
+                    // Родитель не внес `memory` в `cgroup.subtree_control`: у узла нет
+                    // ни `memory.current`, ни `memory.stat`, а его память посчитана
+                    // родителю. Ряд обязан объяснить это, а не выглядеть нулём.
+                    cgroup::CgroupMem {
+                        path: unpriv,
+                        depth: 3,
+                        has_current: false,
+                        mem_missing: Some(cgroup::MemMissing::NotDelegated),
+                        current_kb: 0,
+                        anon_kb: 0,
+                        file_kb: 0,
+                        shmem_kb: 0,
+                        slab_kb: 0,
+                        own_kb: 0,
+                        own_mismatch: false,
+                        procs: vec![4],
+                        hidden_procs: 0,
+                    },
+                ],
                 tmpfs: vec![tmpfs::TmpfsMount {
                     mountpoint: "/dev/shm".into(),
                     used_kb: 4 * MIB,
@@ -950,12 +1456,17 @@ pub(crate) mod fixture {
                 sysv: Vec::new(),
                 sysv_unavailable: false,
             },
+            namespaces: ns,
             blind_spots: vec![cgroup::BlindSpot {
-                path: "/../ts-42-7 (deleted)".into(),
+                path: "/sys/fs/cgroup/user.slice/tool-sandbox/ts-42-7".into(),
+                drawn: "/../ts-42-7 (deleted)".into(),
                 deleted: true,
+                reason: cgroup::BlindReason::Deleted,
                 processes: 3,
                 pss_kb: 96 * MIB,
+                unmeasured: 2,
             }],
+            our_cgroup: Some("/sys/fs/cgroup/user.slice/tool-sandbox/pool/ours".into()),
             // root с read-only cgroup — реальная конфигурация нашего хоста. Default
             // означал бы «мы не root», и guard молча проходил бы не ту ветку.
             availability: Availability::probe(true, false),
@@ -1055,24 +1566,95 @@ mod tests {
 
     #[test]
     fn test_cgroup_grid_strips_prefix_and_shows_shmem() {
-        let g = cgroup_grid(&fx(), 10);
-        assert_eq!(g.rows[0].get(0), "/user.slice/container");
-        assert_eq!(
-            g.rows[0].get(4),
-            "12.0 MiB",
-            "shmem контейнера — часть current"
+        let g = cgroup_grid(&fx());
+        let row = g
+            .rows
+            .iter()
+            .find(|r| r.get(0) == "/user.slice/container")
+            .expect("ряд контейнера");
+        assert_eq!(row.get(5), "12.0 MiB", "shmem контейнера — часть current");
+        // Корень иерархии без memory.current — не ряд: его память равна сумме детей
+        // и удвоила бы любой итог.
+        assert!(
+            !g.rows.iter().any(|r| r.get(0).is_empty()),
+            "корень нельзя показывать рядом"
         );
+        let total = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).starts_with("ИТОГО"))
+            .expect("аддитивный итог");
+        assert_eq!(
+            total.get(1),
+            "600.0 MiB",
+            "складывать можно только «своё»: 88 + 512, а не 600 + 512"
+        );
+    }
+
+    /// «?» без причины глаз читает как ноль, поэтому у каждой строки без
+    /// `memory.current` обязана быть строка с причиной.
+    #[test]
+    fn test_cgroup_grid_explains_missing_memory_interface() {
+        let g = cgroup_grid(&fx());
+        let row = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).contains("нет memory.current"))
+            .expect("причина отсутствия memory.current обязана быть в гриде");
+        assert!(
+            row.get(0).contains("не делегирован"),
+            "делегирование обязано быть названо: {row:?}"
+        );
+        assert_eq!(row.tone, Tone::Blind, "это дыра в учёте, а не примечание");
+        let note = g.rows.last().expect("подпись скопки колонок");
+        assert!(
+            note.get(0).contains("иерархически"),
+            "иерархические колонки обязаны быть подписаны: {note:?}"
+        );
+        let d = cgroup_detail(&fx(), 2);
+        let text: String = d
+            .iter()
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("не делегирован"), "{text}");
+        assert!(
+            text.contains("user.slice/container"),
+            "родитель, который считает эту память, обязан быть назван: {text}"
+        );
+    }
+
+    /// Ряд «namespace не прочитан» обязан назвать причину: «исчез» и «нет доступа»
+    /// — это про доверие к итогу, а `PSS 0 KiB` значил бы «бесплатно», а не «неизвестно».
+    #[test]
+    fn test_ns_unreadable_row_names_a_reason_and_never_a_bare_zero() {
+        let g = ns_grid(&fx(), 20);
+        let row = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).contains("namespace не прочитан"))
+            .expect("нечитаемые обязано быть видно");
+        assert!(row.get(0).contains("нет доступа"), "{row:?}");
+        assert!(
+            row.get(1).contains("не измерено"),
+            "PSS неизвестен — ноль тут был бы ложью: {row:?}"
+        );
+        assert_eq!(row.tone, Tone::Blind, "{row:?}");
     }
 
     /// Главная задача: невидимый нашему namespace cgroup обязан быть назван,
     /// а его память — помечена как неизмеримая, а не как ноль.
     #[test]
     fn test_cgroup_grid_shows_blind_spot_as_unmeasurable() {
-        let g = cgroup_grid(&fx(), 10);
-        let row = g.rows.last().expect("итоговая строка слепых зон");
-        assert!(row.get(0).contains("СЛЕПАЯ ЗОНА"), "{row:?}");
+        let g = cgroup_grid(&fx());
+        let row = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).contains("СЛЕПАЯ ЗОНА"))
+            .expect("ряд слепой зоны");
+        assert!(row.get(0).contains("cgroup удалён"), "{row:?}");
         assert!(
-            row.get(0).contains("96.0 MiB"),
+            row.get(2).contains("96.0 MiB"),
             "PSS обязан быть назван: {row:?}"
         );
         assert_eq!(row.get(1), "?", "current неизмерим — ноль был бы ложью");
@@ -1162,7 +1744,8 @@ mod tests {
 
     #[test]
     fn test_cgroup_detail_on_blind_row_names_the_address() {
-        let d = cgroup_detail(&fx(), 999);
+        // Ряды слепых зон идут сразу за деревом: первый из них — `cs.len()`.
+        let d = cgroup_detail(&fx(), plane_cgroups(&fx()).len());
         let text = Toned::texts(&d).join("\n");
         assert!(text.contains("/../ts-42-7"), "{text}");
         assert!(

@@ -15,6 +15,9 @@ pub struct ProcMem {
     pub uss_kb: u64,
     pub rss_kb: u64,
     pub swap_kb: u64,
+    /// Реальный (effective) uid — чтобы отличить rootless-песочницу от системного
+    /// контейнера: у bwrap без `--disable-userns` все процессы принадлежат nobody.
+    pub uid: u32,
     /// Чей cgroup — единственная нить, связывающая процесс с плоскостью namespaces.
     pub cgroup: String,
     /// `/dev/shm/*`, memfd и SysV, замапленные этим процессом: память переживает его.
@@ -71,12 +74,23 @@ pub fn read_one(pid: u32) -> ProcMem {
         }
         Err(e) => m.unreadable_reason = Some(format!("{e}")),
     }
-    m.swap_kb = std::fs::read_to_string(base.join("status"))
-        .ok()
+    let status = std::fs::read_to_string(base.join("status")).ok();
+    m.swap_kb = status
+        .as_deref()
         .and_then(|s| {
             s.lines().find_map(|l| {
                 l.strip_prefix("VmSwap:")
                     .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            })
+        })
+        .unwrap_or(0);
+    // Uid:\treal\teffective\tsaved\tfs — берём effective: он и решает, чья песочница.
+    m.uid = status
+        .as_deref()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("Uid:")
+                    .and_then(|v| v.split_whitespace().nth(1)?.parse().ok())
             })
         })
         .unwrap_or(0);
@@ -142,5 +156,14 @@ mod tests {
         // PID, которого точно нет — должен дать пометку, а не пустоту.
         let m = read_one(2_147_483_647);
         assert!(m.unreadable_reason.is_some());
+    }
+
+    /// uid нужен плоскости namespaces: без него rootless-песочница неотличима от
+    /// системного контейнера, а «кто это запустил» — единственный след.
+    #[test]
+    fn test_read_one_reports_the_effective_uid() {
+        let me = read_one(std::process::id());
+        assert_eq!(me.uid, unsafe { libc::geteuid() }, "{me:?}");
+        assert!(!me.name.is_empty(), "comm обязан читаться у себя");
     }
 }

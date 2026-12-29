@@ -269,6 +269,9 @@ impl std::fmt::Display for Denied {
 pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize) -> Option<Action> {
     match plane {
         Plane::Balance | Plane::Caps => None,
+        // Namespace — не объект удара: у него нет ни pid, ни cgroup-файла. Чистят
+        // содержимое (процессы, tmpfs), а не видимость.
+        Plane::Ns => None,
         Plane::Processes => {
             let ranked = view::ranked_processes(snap);
             let p = ranked.into_iter().nth(sel)?;
@@ -280,7 +283,7 @@ pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize) -> Option<Action> {
             })
         }
         Plane::Cgroup => {
-            let ranked = view::ranked_cgroups(snap);
+            let ranked = view::plane_cgroups(snap);
             let c = ranked.into_iter().nth(sel)?;
             Some(Action::KillCgroup {
                 path: c.path.clone(),
@@ -312,11 +315,7 @@ pub fn stop_toggle(snap: &Snapshot, sel: usize) -> Option<Action> {
 
 /// `f` — заморозка cgroup. Если он уже заморожен (сделано не нами), цель — разморозить.
 pub fn freeze_toggle(snap: &Snapshot, sel: usize) -> Option<Action> {
-    let path = view::ranked_cgroups(snap)
-        .into_iter()
-        .nth(sel)?
-        .path
-        .clone();
+    let path = view::plane_cgroups(snap).into_iter().nth(sel)?.path.clone();
     Some(if cgroup_frozen(&path) == Some(true) {
         Action::ThawCgroup { path }
     } else {
@@ -328,7 +327,7 @@ pub fn freeze_toggle(snap: &Snapshot, sel: usize) -> Option<Action> {
 /// отсутствует: лимит «столько, сколько занято сейчас» означает «расти запрещено»,
 /// и он не вызывает OOM, в отличие от `memory.max`.
 pub fn cap_target(snap: &Snapshot, sel: usize) -> Option<Action> {
-    let c = view::ranked_cgroups(snap).into_iter().nth(sel)?;
+    let c = view::plane_cgroups(snap).into_iter().nth(sel)?;
     Some(Action::CapMemoryHigh {
         path: c.path.clone(),
         kb: Some(c.current_kb),
@@ -337,7 +336,7 @@ pub fn cap_target(snap: &Snapshot, sel: usize) -> Option<Action> {
 
 /// `x` — попросить ядро вернуть четверть текущего потребления cgroup.
 pub fn reclaim_target(snap: &Snapshot, sel: usize) -> Option<Action> {
-    let c = view::ranked_cgroups(snap).into_iter().nth(sel)?;
+    let c = view::plane_cgroups(snap).into_iter().nth(sel)?;
     Some(Action::Reclaim {
         path: c.path.clone(),
         kb: (c.current_kb / 4).max(1),
@@ -1208,7 +1207,7 @@ mod tests {
             Some(Action::Stop { pid: ranked[0].pid })
         );
         assert!(stop_toggle(&snap, ranked.len()).is_none());
-        let cg = view::ranked_cgroups(&snap);
+        let cg = view::plane_cgroups(&snap);
         let path = cg[0].path.clone();
         assert_eq!(
             cap_target(&snap, 0),
