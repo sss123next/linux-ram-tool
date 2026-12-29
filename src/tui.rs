@@ -1615,11 +1615,15 @@ impl App {
             action, self.dry_run, out
         );
         let tone = outcome_tone(&out);
-        self.status = out.to_string();
+        let outcome_str = out.to_string();
+        self.status = outcome_str.clone();
         self.status_tone = tone;
         self.journal.push(out);
         if !self.dry_run {
             let _ = self.refresh();
+            // refresh() выше перетирает статус на «обновлено: N процессов» —
+            // возвращаем исход действия, чтобы пользователь видел результат.
+            self.status = outcome_str;
             // Снятый узел обязан исчезнуть с экрана сразу же: список, в котором он
             // остался, врёт и про занятую RAM, и про то, что удалять дальше.
             if matches!(
