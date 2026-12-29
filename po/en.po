@@ -72,8 +72,17 @@ msgstr "PSS unknown"
 msgid "PSS-разрез по доменам (не слагаемое баланса); «держит» = PSS + tmpfs домена, tmpfs по доменам не складываются; ⧉ — видна не из одного домена · {} доменов"
 msgstr "PSS split by domain (not a balance term); 'held' = PSS + domain tmpfs, tmpfs does not sum across domains; ⧉ — visible from more than one domain · {} domains"
 
+msgid "dry-run ↔ боевой режим"
+msgstr "dry-run ↔ live mode"
+
+msgid "e внутрь домена"
+msgstr "e into the domain"
+
 msgid "e — переснять"
 msgstr "e — rescan"
+
+msgid "f заморозить · h потолок · x сжать · v вид · o свернуть"
+msgstr "f freeze · h cap · x reclaim · v view · o fold"
 
 msgid "ok (kill: pidfd закрыт — {})"
 msgstr "ok (kill: pidfd closed — {})"
@@ -86,6 +95,9 @@ msgstr "process_madvise (someone else's mm)"
 
 msgid "read-only: kill/лимиты недоступны"
 msgstr "read-only: kill/limits unavailable"
+
+msgid "s стоп/продолжить · m остудить · p выгрузить"
+msgstr "s stop/resume · m chill · p page out"
 
 msgid "tmpfs внутри домена"
 msgstr "tmpfs inside the domain"
@@ -101,6 +113,12 @@ msgstr "tmpfs not readable ({})"
 
 msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
 msgstr "used {} = accounted {} + UNACCOUNTED {}"
+
+msgid "y — выйти · любая другая клавиша — остаться"
+msgstr "y — quit · any other key — stay"
+
+msgid "y — исполнить · c нельзя · u / Esc / любая другая клавиша — снять"
+msgstr "y — execute · c is barred here · u / Esc / any other key — disarm"
 
 msgid "{} proc · {} — оценка по процессам, измерить такой cgroup нечем"
 msgstr "{} proc · {} — estimate from processes, there is no way to measure this cgroup"
@@ -122,6 +140,12 @@ msgid[1] "{} каталога недоступно — их содержимое
 msgid[2] "{} каталогов недоступно — их содержимое в сумму не вошло"
 msgstr[0] "{} directory is unavailable — its contents are not in the sum"
 msgstr[1] "{} directories are unavailable — their contents are not in the sum"
+
+msgid "{}: на этом ряду клавиша {} не применяется; ? покажет карту клавиш"
+msgstr "{}: key {} does not apply to this row; ? shows the key map"
+
+msgid "{}: этот ряд не даёт цели для ступени"
+msgstr "{}: this row offers no target for the step"
 
 msgid "{}домен {} процессов · лидер pid {} ({}) · uid {}"
 msgstr "{} domain {} processes · leader pid {} ({}) · uid {}"
@@ -147,6 +171,24 @@ msgstr "in RAM — blocks held; length — the file size. A sparse or swapped-ou
 msgid "в каталоге нет записей"
 msgstr "the directory has no entries"
 
+msgid "взведено и не исполнено"
+msgstr "armed, not executed"
+
+msgid "взведённого действия нет"
+msgstr "nothing is armed"
+
+msgid "взведённого удара нет — окно закрыто по любой клавише"
+msgstr "no armed strike — any key closes the window"
+
+msgid "вид cgroup"
+msgstr "cgroup view"
+
+msgid "вид: дерево"
+msgstr "view: tree"
+
+msgid "вид: плоский список"
+msgstr "view: flat list"
+
 msgid "вложенность pid namespace {}: задача сидит глубже одного уровня"
 msgstr "pid namespace nesting {}: the task sits deeper than one level"
 
@@ -156,8 +198,26 @@ msgstr "inside"
 msgid "возможность"
 msgstr "capability"
 
+msgid "войти в namespace"
+msgstr "enter the namespace"
+
+msgid "войти в каталог"
+msgstr "enter the directory"
+
 msgid "всего"
 msgstr "total"
+
+msgid "выгрузить страницы"
+msgstr "page them out"
+
+msgid "выход"
+msgstr "quit"
+
+msgid "выход (с подтверждением, если что-то взведено)"
+msgstr "quit (asks first if something is armed)"
+
+msgid "выход отменён"
+msgstr "quit cancelled"
 
 msgid "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок"
 msgstr "above our horizon: {} unread — memory above us is counted by an invisible ancestor"
@@ -195,6 +255,9 @@ msgstr "namespace domain"
 msgid "есть"
 msgstr "present"
 
+msgid "заморозить cgroup"
+msgstr "freeze the cgroup"
+
 msgid "занято"
 msgstr "used"
 
@@ -207,11 +270,20 @@ msgstr "headroom to OOM {} (MemAvailable {} + free swap {}) — {}"
 msgid "запас до OOM неизмерим (MemAvailable {} · swap {}) — НЕ «покой»"
 msgstr "OOM headroom is unmeasurable (MemAvailable {} · swap {}) — NOT “at rest”"
 
+msgid "здесь отступать некуда: выход — q"
+msgstr "nowhere left to step back: quit is q"
+
 msgid "из `{} proc` не прочитан `smaps_rollup` у {} — PSS их неизвестен, а не равен нулю"
 msgstr "out of `{} proc` the `smaps_rollup` of {} could not be read — their PSS is unknown, not zero"
 
 msgid "имя"
 msgstr "name"
+
+msgid "исполнить взведённое"
+msgstr "execute what is armed"
+
+msgid "исполняется…"
+msgstr "executing…"
 
 msgid "использовано"
 msgstr "used"
@@ -222,6 +294,12 @@ msgstr "candidate for unaccounted"
 msgid "каталог: c удалит его целиком со содержимым — обход при удалении идёт заново, и если дерево не влезает в бюджет, удаление отказывается словами"
 msgstr "directory: c deletes it whole along with its contents — the walk is redone at deletion time, and if the tree does not fit the budget the deletion refuses in words"
 
+msgid "клавиши"
+msgstr "keys"
+
+msgid "колесо — ряды · клик — выбрать · двойной клик — войти · правая кнопка — меню"
+msgstr "wheel — rows · click — select · double click — enter · right button — menu"
+
 msgid "комментарий"
 msgstr "comment"
 
@@ -231,11 +309,23 @@ msgstr "component"
 msgid "корень его mount namespace читается не целиком"
 msgstr "its mount namespace root does not read completely"
 
+msgid "любая клавиша закроет окно"
+msgstr "any key closes the window"
+
+msgid "любая клавиша закроет это окно"
+msgstr "any key closes this window"
+
+msgid "меню ряда"
+msgstr "row menu"
+
 msgid "минимум"
 msgstr "min"
 
 msgid "монтирования: {} · tmpfs/ramfs {} — только они держат RAM"
 msgstr "mounts: {} · tmpfs/ramfs {} — only these hold RAM"
+
+msgid "мышь выключена (--no-mouse)"
+msgstr "the mouse is off (--no-mouse)"
 
 msgid "мягкие ступени o/p открыты"
 msgstr "soft steps o/p are open"
@@ -273,8 +363,17 @@ msgstr "no volatile filesystem at all: only SysV shm is held in RAM"
 msgid "нужен CAP_SYS_NICE в init user namespace"
 msgstr "CAP_SYS_NICE in the init user namespace is required"
 
+msgid "обновить снимок"
+msgstr "refresh the snapshot"
+
 msgid "обновление только по r"
 msgstr "refresh only with r"
+
+msgid "обратимо"
+msgstr "reversible"
+
+msgid "обратного шага нет: z это не вернёт"
+msgstr "no way back: z will not return this"
 
 msgid "обход срезан"
 msgstr "walk truncated"
@@ -291,11 +390,26 @@ msgstr "released"
 msgid "особый файл: удаляется сам узел, куда он ведёт — не трогаем"
 msgstr "special file: unlinking it would remove the node it points at — left alone"
 
+msgid "остудить (madvise)"
+msgstr "chill (madvise)"
+
 msgid "отказ"
 msgstr "refused"
 
+msgid "откатить последний обратимый шаг"
+msgstr "revert the last reversible step"
+
+msgid "откатывать нечего"
+msgstr "there is nothing to revert"
+
+msgid "откатываются по z"
+msgstr "revertible by z"
+
 msgid "отличается: {}"
 msgstr "differs: {}"
+
+msgid "палитра / язык"
+msgstr "palette / language"
 
 msgid "память"
 msgstr "memory"
@@ -303,14 +417,32 @@ msgstr "memory"
 msgid "память charge'ится в {} — за изоляцию отвечает не cgroup"
 msgstr "memory is charged to {} — isolation is enforced by something other than this cgroup"
 
+msgid "первый ряд / последний"
+msgstr "first row / last row"
+
+msgid "переснять это дерево"
+msgstr "rescan this tree"
+
 msgid "плоский список по «своему» (оно складывается), «поддерево» через уровень — нет; «?» в хвосте, а не как ноль"
 msgstr "flat list by “own” (it adds up), “subtree” across a level — it does not; “?” rows sort last, not as zero"
+
+msgid "плоскости"
+msgstr "planes"
 
 msgid "поддерево {} · своё {} · depth {}"
 msgstr "subtree {} · own {} · depth {}"
 
+msgid "подробности ряда"
+msgstr "row details"
+
+msgid "подтверждение"
+msgstr "confirmation"
+
 msgid "посчитано"
 msgstr "accounted"
+
+msgid "потолок memory.high / удалить tmpfs"
+msgstr "memory.high cap / delete tmpfs"
 
 msgid "примечание"
 msgstr "note"
@@ -333,23 +465,53 @@ msgstr "outside path"
 msgid "разных ФС {} · {} точек повторяют их — память учтена один раз"
 msgstr "{} distinct filesystems · {} mount points duplicate them — the memory is counted once"
 
+msgid "разрушающая ступень"
+msgstr "destructive step"
+
+msgid "режим dry-run: показываем удар, ядро не трогаем"
+msgstr "dry-run mode: we show the strike, we do not touch the kernel"
+
+msgid "режим БОЕВОЙ: удар уйдёт в ядро"
+msgstr "LIVE mode: the strike goes into the kernel"
+
+msgid "ряд выше/ниже"
+msgstr "row up/down"
+
 msgid "ряд называет место, где мы сейчас: удаляют узлы под ним, сама строка не удаляется"
 msgstr "the row names where we are now: nodes under it get deleted, this row itself never does"
 
 msgid "ряды окна ведут в чужую mount namespace"
 msgstr "the window rows lead into someone else’s mount namespace"
 
+msgid "ряды этой плоскости: {}"
+msgstr "rows of this plane: {}"
+
 msgid "сам по себе ничего не гарантирует"
 msgstr "on its own it guarantees nothing"
 
+msgid "свернуть поддерево"
+msgstr "fold the subtree"
+
 msgid "сегментов нет"
 msgstr "no segments"
+
+msgid "сжать (memory.reclaim)"
+msgstr "reclaim (memory.reclaim)"
 
 msgid "слагаемое модели: входит в «посчитано»"
 msgstr "term of the model: included in “accounted”"
 
 msgid "служебная строка: удалять нечего"
 msgstr "bookkeeping row: nothing to delete"
+
+msgid "снимать нечего"
+msgstr "there is nothing to disarm"
+
+msgid "снято: {}"
+msgstr "disarmed: {}"
+
+msgid "снять взведённое"
+msgstr "disarm what is armed"
 
 msgid "совпадает с нашим"
 msgstr "matches ours"
@@ -362,6 +524,18 @@ msgstr "list not read"
 
 msgid "срез: пересекается с другими строками, в «посчитано» не входит"
 msgstr "slice: overlaps other rows, not included in “accounted”"
+
+msgid "стоп / продолжить"
+msgstr "stop / resume"
+
+msgid "страница"
+msgstr "page"
+
+msgid "стрелки — выбор · Enter — то же, что клавиша · Esc — закрыть"
+msgstr "arrows — select · Enter — same as the key · Esc — close"
+
+msgid "ступень: окно, затем y"
+msgstr "step: a window, then y"
 
 msgid "сумма «не меньше»: обход был срезан бюджетом или внутрь чего-то не пустили"
 msgstr "“at least” sum: the walk was cut by the budget or something refused to open"
@@ -393,6 +567,12 @@ msgstr "deleting tmpfs files from here goes through /proc/<pid>/root: the very s
 msgid "удар по задаче, а не по номеру pid"
 msgstr "a strike at the task, not at a pid number"
 
+msgid "удар уже взведён: y исполнит, u снимет, c здесь запрещена"
+msgstr "the strike is already armed: y executes, u disarms, c is barred here"
+
+msgid "удар уже взведён: исполняет y, снимает u — вторая `c` ничего не добавляет"
+msgstr "the strike is already armed: y executes, u disarms — a second `c` adds nothing"
+
 msgid "участники: {} видно из нашего pid namespace, {} нарисованы нулём"
 msgstr "members: {} visible from our pid namespace, {} drawn as zero"
 
@@ -407,6 +587,12 @@ msgstr "a foreign filesystem is not our RAM and not our responsibility"
 
 msgid "чужие ФС"
 msgstr "foreign filesystems"
+
+msgid "шаг назад: дерево → окно → верх"
+msgstr "one step back: tree → window → top"
+
+msgid "шагов в журнале"
+msgstr "steps in the journal"
 
 msgid "язык: {} ({}) · перевод {} из {}"
 msgstr "language: {} ({}) · translated {} of {}"

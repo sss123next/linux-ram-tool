@@ -303,7 +303,7 @@ impl Pending {
         };
         match self {
             Pending::Staged(_) => format!(
-                "[{mode}] {} · {} · повтори c для подтверждения",
+                "[{mode}] {} · {} · y исполнит, u снимет",
                 a.describe(),
                 a.effect()
             ),

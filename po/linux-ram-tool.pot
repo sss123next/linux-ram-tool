@@ -80,8 +80,20 @@ msgstr ""
 msgid "PSS-разрез по доменам (не слагаемое баланса); «держит» = PSS + tmpfs домена, tmpfs по доменам не складываются; ⧉ — видна не из одного домена · {} доменов"
 msgstr ""
 
+#: src/tui.rs
+msgid "dry-run ↔ боевой режим"
+msgstr ""
+
+#: src/tui.rs
+msgid "e внутрь домена"
+msgstr ""
+
 #: src/view.rs
 msgid "e — переснять"
+msgstr ""
+
+#: src/tui.rs
+msgid "f заморозить · h потолок · x сжать · v вид · o свернуть"
 msgstr ""
 
 #: src/control.rs
@@ -98,6 +110,10 @@ msgstr ""
 
 #: src/view.rs
 msgid "read-only: kill/лимиты недоступны"
+msgstr ""
+
+#: src/tui.rs
+msgid "s стоп/продолжить · m остудить · p выгрузить"
 msgstr ""
 
 #: src/view.rs
@@ -118,6 +134,14 @@ msgstr ""
 
 #: src/view.rs
 msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
+msgstr ""
+
+#: src/view.rs
+msgid "y — выйти · любая другая клавиша — остаться"
+msgstr ""
+
+#: src/view.rs
+msgid "y — исполнить · c нельзя · u / Esc / любая другая клавиша — снять"
 msgstr ""
 
 #: src/view.rs
@@ -147,6 +171,14 @@ msgid[2] "{} каталогов недоступно — их содержимо
 msgstr[0] ""
 msgstr[1] ""
 msgstr[2] ""
+
+#: src/tui.rs
+msgid "{}: на этом ряду клавиша {} не применяется; ? покажет карту клавиш"
+msgstr ""
+
+#: src/tui.rs
+msgid "{}: этот ряд не даёт цели для ступени"
+msgstr ""
 
 #: src/view.rs
 msgid "{}домен {} процессов · лидер pid {} ({}) · uid {}"
@@ -181,6 +213,30 @@ msgid "в каталоге нет записей"
 msgstr ""
 
 #: src/view.rs
+msgid "взведено и не исполнено"
+msgstr ""
+
+#: src/view.rs
+msgid "взведённого действия нет"
+msgstr ""
+
+#: src/tui.rs
+msgid "взведённого удара нет — окно закрыто по любой клавише"
+msgstr ""
+
+#: src/view.rs
+msgid "вид cgroup"
+msgstr ""
+
+#: src/tui.rs
+msgid "вид: дерево"
+msgstr ""
+
+#: src/tui.rs
+msgid "вид: плоский список"
+msgstr ""
+
+#: src/view.rs
 msgid "вложенность pid namespace {}: задача сидит глубже одного уровня"
 msgstr ""
 
@@ -193,7 +249,31 @@ msgid "возможность"
 msgstr ""
 
 #: src/view.rs
+msgid "войти в namespace"
+msgstr ""
+
+#: src/tui.rs
+msgid "войти в каталог"
+msgstr ""
+
+#: src/view.rs
 msgid "всего"
+msgstr ""
+
+#: src/view.rs
+msgid "выгрузить страницы"
+msgstr ""
+
+#: src/tui.rs
+msgid "выход"
+msgstr ""
+
+#: src/tui.rs
+msgid "выход (с подтверждением, если что-то взведено)"
+msgstr ""
+
+#: src/tui.rs
+msgid "выход отменён"
 msgstr ""
 
 #: src/view.rs
@@ -245,6 +325,10 @@ msgid "есть"
 msgstr ""
 
 #: src/view.rs
+msgid "заморозить cgroup"
+msgstr ""
+
+#: src/view.rs
 msgid "занято"
 msgstr ""
 
@@ -260,12 +344,24 @@ msgstr ""
 msgid "запас до OOM неизмерим (MemAvailable {} · swap {}) — НЕ «покой»"
 msgstr ""
 
+#: src/tui.rs
+msgid "здесь отступать некуда: выход — q"
+msgstr ""
+
 #: src/view.rs
 msgid "из `{} proc` не прочитан `smaps_rollup` у {} — PSS их неизвестен, а не равен нулю"
 msgstr ""
 
 #: src/view.rs
 msgid "имя"
+msgstr ""
+
+#: src/tui.rs
+msgid "исполнить взведённое"
+msgstr ""
+
+#: src/view.rs
+msgid "исполняется…"
 msgstr ""
 
 #: src/view.rs
@@ -278,6 +374,14 @@ msgstr ""
 
 #: src/view.rs
 msgid "каталог: c удалит его целиком со содержимым — обход при удалении идёт заново, и если дерево не влезает в бюджет, удаление отказывается словами"
+msgstr ""
+
+#: src/tui.rs
+msgid "клавиши"
+msgstr ""
+
+#: src/tui.rs
+msgid "колесо — ряды · клик — выбрать · двойной клик — войти · правая кнопка — меню"
 msgstr ""
 
 #: src/view.rs
@@ -293,6 +397,18 @@ msgid "корень его mount namespace читается не целиком"
 msgstr ""
 
 #: src/view.rs
+msgid "любая клавиша закроет окно"
+msgstr ""
+
+#: src/tui.rs
+msgid "любая клавиша закроет это окно"
+msgstr ""
+
+#: src/tui.rs
+msgid "меню ряда"
+msgstr ""
+
+#: src/view.rs
 msgid "минимум"
 msgstr ""
 
@@ -300,11 +416,15 @@ msgstr ""
 msgid "монтирования: {} · tmpfs/ramfs {} — только они держат RAM"
 msgstr ""
 
+#: src/tui.rs
+msgid "мышь выключена (--no-mouse)"
+msgstr ""
+
 #: src/view.rs
 msgid "мягкие ступени o/p открыты"
 msgstr ""
 
-#: src/view.rs
+#: src/tui.rs src/view.rs
 msgid "наверх"
 msgstr ""
 
@@ -349,7 +469,19 @@ msgid "нужен CAP_SYS_NICE в init user namespace"
 msgstr ""
 
 #: src/tui.rs
+msgid "обновить снимок"
+msgstr ""
+
+#: src/tui.rs
 msgid "обновление только по r"
+msgstr ""
+
+#: src/view.rs
+msgid "обратимо"
+msgstr ""
+
+#: src/view.rs
+msgid "обратного шага нет: z это не вернёт"
 msgstr ""
 
 #: src/view.rs
@@ -373,11 +505,31 @@ msgid "особый файл: удаляется сам узел, куда он 
 msgstr ""
 
 #: src/view.rs
+msgid "остудить (madvise)"
+msgstr ""
+
+#: src/view.rs
 msgid "отказ"
+msgstr ""
+
+#: src/tui.rs
+msgid "откатить последний обратимый шаг"
+msgstr ""
+
+#: src/view.rs
+msgid "откатывать нечего"
+msgstr ""
+
+#: src/view.rs
+msgid "откатываются по z"
 msgstr ""
 
 #: src/view.rs
 msgid "отличается: {}"
+msgstr ""
+
+#: src/tui.rs
+msgid "палитра / язык"
 msgstr ""
 
 #: src/view.rs
@@ -388,16 +540,40 @@ msgstr ""
 msgid "память charge'ится в {} — за изоляцию отвечает не cgroup"
 msgstr ""
 
+#: src/tui.rs
+msgid "первый ряд / последний"
+msgstr ""
+
+#: src/tui.rs
+msgid "переснять это дерево"
+msgstr ""
+
 #: src/view.rs
 msgid "плоский список по «своему» (оно складывается), «поддерево» через уровень — нет; «?» в хвосте, а не как ноль"
+msgstr ""
+
+#: src/tui.rs
+msgid "плоскости"
 msgstr ""
 
 #: src/view.rs
 msgid "поддерево {} · своё {} · depth {}"
 msgstr ""
 
+#: src/tui.rs
+msgid "подробности ряда"
+msgstr ""
+
+#: src/tui.rs
+msgid "подтверждение"
+msgstr ""
+
 #: src/view.rs
 msgid "посчитано"
+msgstr ""
+
+#: src/view.rs
+msgid "потолок memory.high / удалить tmpfs"
 msgstr ""
 
 #: src/view.rs
@@ -429,6 +605,22 @@ msgid "разных ФС {} · {} точек повторяют их — пам�
 msgstr ""
 
 #: src/view.rs
+msgid "разрушающая ступень"
+msgstr ""
+
+#: src/view.rs
+msgid "режим dry-run: показываем удар, ядро не трогаем"
+msgstr ""
+
+#: src/view.rs
+msgid "режим БОЕВОЙ: удар уйдёт в ядро"
+msgstr ""
+
+#: src/tui.rs
+msgid "ряд выше/ниже"
+msgstr ""
+
+#: src/view.rs
 msgid "ряд называет место, где мы сейчас: удаляют узлы под ним, сама строка не удаляется"
 msgstr ""
 
@@ -436,12 +628,24 @@ msgstr ""
 msgid "ряды окна ведут в чужую mount namespace"
 msgstr ""
 
+#: src/tui.rs
+msgid "ряды этой плоскости: {}"
+msgstr ""
+
 #: src/view.rs
 msgid "сам по себе ничего не гарантирует"
 msgstr ""
 
 #: src/view.rs
+msgid "свернуть поддерево"
+msgstr ""
+
+#: src/view.rs
 msgid "сегментов нет"
+msgstr ""
+
+#: src/view.rs
+msgid "сжать (memory.reclaim)"
 msgstr ""
 
 #: src/view.rs
@@ -450,6 +654,18 @@ msgstr ""
 
 #: src/view.rs
 msgid "служебная строка: удалять нечего"
+msgstr ""
+
+#: src/tui.rs
+msgid "снимать нечего"
+msgstr ""
+
+#: src/tui.rs
+msgid "снято: {}"
+msgstr ""
+
+#: src/tui.rs
+msgid "снять взведённое"
 msgstr ""
 
 #: src/view.rs
@@ -466,6 +682,22 @@ msgstr ""
 
 #: src/view.rs
 msgid "срез: пересекается с другими строками, в «посчитано» не входит"
+msgstr ""
+
+#: src/view.rs
+msgid "стоп / продолжить"
+msgstr ""
+
+#: src/tui.rs
+msgid "страница"
+msgstr ""
+
+#: src/view.rs
+msgid "стрелки — выбор · Enter — то же, что клавиша · Esc — закрыть"
+msgstr ""
+
+#: src/tui.rs
+msgid "ступень: окно, затем y"
 msgstr ""
 
 #: src/view.rs
@@ -508,6 +740,14 @@ msgstr ""
 msgid "удар по задаче, а не по номеру pid"
 msgstr ""
 
+#: src/tui.rs
+msgid "удар уже взведён: y исполнит, u снимет, c здесь запрещена"
+msgstr ""
+
+#: src/tui.rs
+msgid "удар уже взведён: исполняет y, снимает u — вторая `c` ничего не добавляет"
+msgstr ""
+
 #: src/view.rs
 msgid "участники: {} видно из нашего pid namespace, {} нарисованы нулём"
 msgstr ""
@@ -526,6 +766,14 @@ msgstr ""
 
 #: src/view.rs
 msgid "чужие ФС"
+msgstr ""
+
+#: src/tui.rs
+msgid "шаг назад: дерево → окно → верх"
+msgstr ""
+
+#: src/view.rs
+msgid "шагов в журнале"
 msgstr ""
 
 #: src/tui.rs

@@ -2526,6 +2526,260 @@ pub fn has_children(s: &Snapshot, path: &str) -> bool {
         .any(|c| c.depth > 0 && c.path.starts_with(&pre))
 }
 
+/// Пункт контекстного меню — ровно то же разрешение ряда, что и клавиша: меню
+/// ничего не исполняет само, оно ведёт той же дорогой, что ведёт клавиша.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    /// Клавиша, которой это же действие делается с клавиатуры. Пусто — у действия
+    /// клавиши нет (например «подробности» уже на экране).
+    pub key: char,
+    /// Что пункт обещает сделать.
+    pub what: String,
+    /// Ложь в тоне стоит дороже лжи в тексте: отказ тонирован иначе, чем удар.
+    pub tone: Tone,
+    /// Пункт отказывает: он показан и назван отказом, а не спрятан — иначе
+    /// исчезнувшая ступень читалась бы как «такой ступени не бывает».
+    pub dead: bool,
+}
+
+/// Контекстное меню ряда: заголовок обязан назвать ряд, иначе меню из одного
+/// списка наложится на другой и удар уйдёт по не тому объекту.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    pub title: String,
+    pub items: Vec<MenuItem>,
+    pub sel: usize,
+}
+
+impl Menu {
+    /// Наведение цикличное: меню может быть короче, чем один экран стрелок.
+    pub fn shift(&mut self, delta: i32) {
+        if self.items.is_empty() {
+            return;
+        }
+        let n = self.items.len() as i32;
+        let cur = self.sel as i32;
+        self.sel = (cur + delta).rem_euclid(n) as usize;
+    }
+}
+
+/// Имя ступени по клавише — один источник и для меню, и для подсказки, и для
+/// отказа «эта клавиша здесь ни при чём». Держим его здесь, а не в `Plane`:
+/// подсказка, меню и отказ обязаны называть ряд одним словом.
+pub fn step_name(key: char) -> Option<&'static str> {
+    Some(match key {
+        'c' => t!("разрушающая ступень"),
+        's' => t!("стоп / продолжить"),
+        'm' => t!("остудить (madvise)"),
+        'p' => t!("выгрузить страницы"),
+        'f' => t!("заморозить cgroup"),
+        'h' => t!("потолок memory.high / удалить tmpfs"),
+        'x' => t!("сжать (memory.reclaim)"),
+        'o' => t!("свернуть поддерево"),
+        'e' => t!("войти в namespace"),
+        'v' => t!("вид cgroup"),
+        _ => return None,
+    })
+}
+
+/// Как напечатать клавишу пункта меню: управляющие клавиши называются словами,
+/// а не печатаются в строку — возврат каретки в середине пункта это дырка в
+/// экране, а не подсказка.
+fn key_hint(key: char) -> String {
+    match key {
+        '\r' => "Enter".to_owned(),
+        '\u{8}' => "Backspace".to_owned(),
+        '\0' => String::new(),
+        c => c.to_string(),
+    }
+}
+
+/// Что здесь кликают мышью. Ряд и страница — чтобы удар не выбирал «индекс
+/// строки кадра», который к адресуемому объекту отношения не имеет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// Цифра плоскости в нижней строке.
+    Plane(usize),
+    /// Цифра вкладки открытого окна.
+    Tab(usize),
+    /// Ряд данных — адресный объект, тот же индекс, что у `sel`.
+    Row(usize),
+    /// Пустая полоса над/под данными: ±1 страница.
+    Page(i8),
+}
+
+/// Содержимое окна подтверждения. Раньше всё это лезло в одну строку состояния и
+/// обрезалось по ширине терминала: человек подтверждал то, чего не дочитал.
+pub fn confirm_lines(p: &crate::control::Pending, dry_run: bool) -> Vec<Toned> {
+    let a = p.action();
+    let mut out = Vec::new();
+    out.push(Toned::new(
+        if dry_run {
+            t!("режим dry-run: показываем удар, ядро не трогаем").to_owned()
+        } else {
+            t!("режим БОЕВОЙ: удар уйдёт в ядро").to_owned()
+        },
+        if dry_run { Tone::Warn } else { Tone::Danger },
+    ));
+    out.push(Toned::new(a.describe(), Tone::Text));
+    out.push(Toned::new(a.effect(), Tone::Muted));
+    out.push(match a.revert() {
+        Some(r) => Toned::new(
+            format!("{}: z — {}", t!("обратимо"), r.describe()),
+            Tone::Ok,
+        ),
+        None => Toned::new(
+            t!("обратного шага нет: z это не вернёт").to_owned(),
+            Tone::Warn,
+        ),
+    });
+    out.push(Toned::new(String::new(), Tone::Text));
+    out.push(match p {
+        crate::control::Pending::Staged(_) => Toned::new(
+            t!("y — исполнить · c нельзя · u / Esc / любая другая клавиша — снять").to_owned(),
+            Tone::Header,
+        ),
+        crate::control::Pending::Armed(_) => {
+            Toned::new(t!("исполняется…").to_owned(), Tone::Danger)
+        }
+    });
+    out
+}
+
+/// Отказ целиком. Строка состояния его обрезала — здесь он печатается весь, и
+/// окно открывается ровно тогда, когда футер его не вмещает.
+pub fn refusal_lines(why: &str) -> Vec<Toned> {
+    vec![
+        Toned::new(t!("отказ").to_owned(), Tone::Bad),
+        Toned::new(why.to_owned(), Tone::Text),
+        Toned::new(String::new(), Tone::Text),
+        Toned::new(t!("любая клавиша закроет окно").to_owned(), Tone::Muted),
+    ]
+}
+
+/// Окно выхода: сказать, что теряется, прежде чем терминал вернётся оболочке.
+pub fn quit_lines(
+    pending: Option<&crate::control::Action>,
+    steps: usize,
+    undoable: usize,
+) -> Vec<Toned> {
+    let mut out = Vec::new();
+    match pending {
+        Some(a) => out.push(Toned::new(
+            format!("{}: {}", t!("взведено и не исполнено"), a.describe()),
+            Tone::Danger,
+        )),
+        None => out.push(Toned::new(
+            t!("взведённого действия нет").to_owned(),
+            Tone::Muted,
+        )),
+    }
+    out.push(Toned::new(
+        format!(
+            "{}: {} · {}",
+            t!("шагов в журнале"),
+            steps,
+            if undoable > 0 {
+                format!("{} {undoable}", t!("откатываются по z"))
+            } else {
+                t!("откатывать нечего").to_owned()
+            }
+        ),
+        Tone::Muted,
+    ));
+    out.push(Toned::new(String::new(), Tone::Text));
+    out.push(Toned::new(
+        t!("y — выйти · любая другая клавиша — остаться").to_owned(),
+        Tone::Header,
+    ));
+    out
+}
+
+/// Ширина надписи в колонках терминала. Символ иероглифа стоит двух колонок, и
+/// окно, отмеренное в символах, выходит вдвое уже своего же текста; ratatui тогда
+/// молча режет хвост — а в хвосте у нас причина отказа. Мера та же, что у
+/// ratatui (`unicode-width`), чтобы свёртка не расходилась с отсечкой.
+pub fn cols(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// Префикс не шире `cells` колонок; режется по символам, а не по байтам.
+fn take_cols(text: &str, cells: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > cells {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out
+}
+
+/// Хвост не шире `cells` колонок.
+fn tail_cols(text: &str, cells: usize) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in text.chars().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > cells {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out.into_iter().rev().collect()
+}
+
+/// Свернуть строку в ширину, не перенеся. Меню кликабельно, а значит его пункты
+/// обязаны лежать ровно на своей строке: перенос сдвинул бы нижние пункты, и удар
+/// пришёлся бы не по тому пункту, на который смотрел человек. Поэтому окно меню не
+/// переносит, а сворачивает — и оставляет хвост, потому что в хвосте причина отказа.
+/// Окна, по которым не бьют (подтверждение, справка), переносятся свободно.
+pub fn elide(text: &str, width: usize) -> String {
+    let all = cols(text);
+    if all <= width {
+        return text.to_owned();
+    }
+    if width < 4 {
+        return take_cols(text, width);
+    }
+    let tail = (width / 3).clamp(1, all - 1);
+    let head = width - tail - 1; // колонка под `…`
+    let mut out = take_cols(text, head);
+    out.push('…');
+    out.push_str(&tail_cols(text, tail));
+    out
+}
+
+/// Пункты меню рядом с их клавишами; отказный пункт показывает причину, а не
+/// молчит — иначе «ступени нет» выглядело бы как свойство ряда, а не как ответ.
+pub fn menu_lines(m: &Menu) -> Vec<Toned> {
+    let mut out = Vec::new();
+    out.push(Toned::new(m.title.clone(), Tone::Header));
+    for (i, it) in m.items.iter().enumerate() {
+        let mark = if i == m.sel { "› " } else { "  " };
+        let keys = key_hint(it.key);
+        let keys = if keys.is_empty() {
+            String::new()
+        } else {
+            format!("{keys} ")
+        };
+        out.push(Toned::new(
+            format!("{mark}{keys}{}", it.what),
+            if it.dead { Tone::Blind } else { it.tone },
+        ));
+    }
+    out.push(Toned::new(String::new(), Tone::Text));
+    out.push(Toned::new(
+        t!("стрелки — выбор · Enter — то же, что клавиша · Esc — закрыть").to_owned(),
+        Tone::Muted,
+    ));
+    out
+}
+
 /// Детерминированный снапшот для тестов: живая система не должна диктовать ожидания.
 #[cfg(test)]
 pub(crate) mod fixture {
@@ -3646,5 +3900,69 @@ mod tests {
             v.iter().any(|l| l.tone == Tone::Bad),
             "отказ обязан выглядеть отказом:\n{text}"
         );
+    }
+
+    /// Свёрнутая строка не имеет права стать длиннее отведённого, потерять начало
+    /// (имя ступени) или конец (причину отказа): меню по этим строкам кликает, и
+    /// перенос сдвинул бы пункты относительно ударов мыши.
+    #[test]
+    fn test_elide_keeps_head_and_tail_and_never_grows() {
+        let long =
+            "остановить (SIGSTOP) — процесс 12345 «python»: сигнал уже послан кому-то другому";
+        for w in [0usize, 1, 3, 4, 8, 12, 20, 40, 80, 200] {
+            let e = elide(long, w);
+            assert!(cols(&e) <= w, "свёрнутая строка шире окна при w={w}: {e:?}");
+            if w >= 8 {
+                assert!(
+                    long.starts_with(&e.chars().take(w / 2).collect::<String>()),
+                    "начало потеряно при w={w}: {e:?}"
+                );
+                assert!(
+                    long.ends_with(
+                        &e.chars()
+                            .skip(e.chars().count() - (w / 3))
+                            .collect::<String>()
+                    ),
+                    "хвост (причина) потерян при w={w}: {e:?}"
+                );
+            }
+        }
+        assert_eq!(elide("коротко", 40), "коротко", "короткое не сворачивается");
+        assert!(
+            elide(long, 20).contains('…'),
+            "свёрнутая строка обязана признаться, что свёрнута"
+        );
+    }
+
+    /// Иероглиф стоит двух колонок: свёртка, отмеренная в символах, печатает
+    /// строку вдвое шире окна, а ratatui молча режет ей хвост — то есть причину.
+    #[test]
+    fn test_elide_measures_the_glyphs_a_terminal_widens() {
+        let wide = "冻结 cgroup：本行不适用按键 f；？会显示按键表，此处是拒绝的原因";
+        assert!(
+            cols(wide) > wide.chars().count(),
+            "фикстура обязана быть шире в колонках, чем в символах"
+        );
+        for w in [8usize, 12, 20, 40, 60, 120] {
+            let e = elide(wide, w);
+            assert!(
+                cols(&e) <= w,
+                "свёрнутая строка шире окна при w={w}: {} колонок в {e:?}",
+                cols(&e)
+            );
+            if w >= 12 {
+                assert!(
+                    wide.starts_with(&take_cols(&e, w / 3)),
+                    "начало потеряно при w={w}: {e:?}"
+                );
+                // Хвост — всё после `…`; сам значок свёртки в фикстуре не встречается.
+                let tail = e.split('…').next_back().unwrap_or_default().to_owned();
+                assert!(
+                    !tail.is_empty() && wide.ends_with(&tail),
+                    "хвост (причина) потерян при w={w}: {e:?}"
+                );
+            }
+        }
+        assert_eq!(elide(wide, 200), wide, "короткое не сворачивается");
     }
 }

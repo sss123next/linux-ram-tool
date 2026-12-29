@@ -12,16 +12,19 @@ use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 
 use crate::control::{self, Engine, Journal, Pending};
@@ -57,11 +60,16 @@ impl Plane {
     /// Подсказка по подготовительным клавишам этой плоскости. `c` (подтвердить)
     /// одна на все ступени, поэтому её здесь нет. Пусто там, где ступеней нет:
     /// показать «действия доступны», когда их нет, — то же враньё, что и `0` вместо
-    /// «недоступно».
+    /// «недоступно». `o` в процессах уехала на `m`: та же буква в дереве cgroup
+    /// сворачивает ветку, а один ряд не может значить два разных действия.
     pub fn steps_hint(self) -> &'static str {
         match self {
-            Plane::Processes => "s стоп · o остудить · p выгрузить",
-            Plane::Cgroup => "f заморозить · h потолок · x сжать · v вид · o свернуть",
+            Plane::Processes => {
+                crate::t!("s стоп/продолжить · m остудить · p выгрузить")
+            }
+            Plane::Cgroup => {
+                crate::t!("f заморозить · h потолок · x сжать · v вид · o свернуть")
+            }
             Plane::Shmem => view::du_steps(),
             Plane::Balance | Plane::Ns | Plane::Caps => "",
         }
@@ -72,7 +80,7 @@ impl Plane {
     /// врать про «нет доступных действий» там, где их правда нет.
     pub fn peek_hint(self) -> &'static str {
         match self {
-            Plane::Ns => "e внутрь домена",
+            Plane::Ns => crate::t!("e внутрь домена"),
             _ => "",
         }
     }
@@ -95,6 +103,66 @@ impl Plane {
     }
 }
 
+/// Какое окно сейчас поверх экрана. Варианты, а не «одна строка текста»: у отказа
+/// не должно быть шанса притвориться подтверждением — окно, которое жмёт Enter и
+/// при этом показывает отказ, это готовый инцидент.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    /// Взведённый удар: `y` исполняет, любая другая клавиша снимает.
+    Confirm,
+    /// Причина целиком — та, что не влезла в футер.
+    Refusal(String),
+    /// Запрос подтверждения выхода (есть невзятое взведённое действие).
+    Quit,
+    /// Карта клавиш текущего контекста (`?`).
+    Keys,
+    /// Правый клик: действия над выбранным рядом.
+    Menu(view::Menu),
+}
+
+/// Прямоугольники последнего кадра. Hit-test и размер страницы обязаны брать
+/// ровно те же rects, что нарисованы, — иначе клик однажды ударит не по
+/// подсвеченному ряду, а это проверяется только на живом экране.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Geom {
+    /// Таблица целиком, с рамкой; если открыт drill-down — его левая часть, там,
+    /// где лежат ряды.
+    pub table: Option<Rect>,
+    /// Нижняя строка: по ней опознаются клики по цифрам плоскостей и вкладок.
+    pub tabs: Option<Rect>,
+    /// Сколько рядов данных влезает в окно прокрутки (PgDn).
+    pub page: usize,
+    /// Какие колонки нижней строки куда ведут.
+    pub hits: Vec<(u16, u16, view::Hit)>,
+    /// Прямоугольник последнего окна: клики внутри меню становятся пунктом, клики
+    /// мимо — закрывают окно.
+    pub popup: Option<Rect>,
+    /// Сколько колонок нижней строки осталось под статус. Футер дописывает статус
+    /// последним, и всё, что длиннее остатка, ratatui обрезает молча — поэтому
+    /// «вмещается ли отказ» решается по этому числу. Нуль означает, что футер ещё
+    /// ни разу не рисовали: пока не доказано обратное, считаем, что не влезет.
+    pub status_room: usize,
+}
+
+/// Окно по центру. Шире трёх четвертей экрана оно не распухает даже ради очень
+/// длинного пути: окно, съевшее экран, не показывает тот ряд, ради которого его
+/// открыли.
+fn popup_rect(lines: usize, width: usize, area: Rect) -> Rect {
+    let wide = usize::from(area.width);
+    let tall = usize::from(area.height);
+    let w = width
+        .clamp(20, wide.max(20))
+        .min((wide * 3 / 4).max(20))
+        .min(wide.max(1)) as u16;
+    let h = (lines + 2).min(tall.max(1)) as u16;
+    Rect::new(
+        area.x + (area.width.saturating_sub(w)) / 2,
+        area.y + (area.height.saturating_sub(h)) / 2,
+        w,
+        h,
+    )
+}
+
 pub struct App {
     pub snap: Snapshot,
     pub plane: Plane,
@@ -112,6 +180,19 @@ pub struct App {
     pub detail: bool,
     /// Двухшаговое подтверждение: Staged → Armed → исполнено.
     pub pending: Option<Pending>,
+    /// Окно поверх экрана. Решение живёт в `pending`, окно только показывает и
+    /// спрашивает: оно не имеет доступа к `Engine` и не может ничего исполнить.
+    pub dialog: Option<Dialog>,
+    /// Геометрия последнего кадра. Клик по экрану без неё нельзя превратить в
+    /// ряд, а PgDn — в число строк; считается она ровно один раз, в `draw`, и
+    /// оттуда же берутся прямоугольники для hit-test — иначе клик и подсветка
+    /// однажды разойдутся, и это станет видно только по чужому удалённому файлу.
+    pub geom: Geom,
+    /// Ловим ли мышь. `false` (--no-mouse) — терминал распоряжается ею сам, и ни
+    /// один клик до приложения не доходит вовсе.
+    pub mouse: bool,
+    /// Прошлый клик по ряду — по нему опознается двойной.
+    pub last_click: Option<(usize, Instant)>,
     /// По умолчанию — боевой режим выключен: клавиша `c` сначала только показывает,
     /// что бы произошло. `d` переключает.
     pub dry_run: bool,
@@ -220,6 +301,10 @@ impl App {
             limit: 60,
             detail: false,
             pending: None,
+            dialog: None,
+            geom: Geom::default(),
+            mouse: true,
+            last_click: None,
             dry_run: true,
             cgroups: view::Tree::default(),
             inside: None,
@@ -675,15 +760,21 @@ impl App {
         };
     }
 
-    /// Взводит ступень по результату разрешения ряда: `Ok` — готовим действие,
-    /// `Err` — названный отказ ряда, `None` — клавиша здесь вообще ни к чему.
-    /// В окне пустого отказа не бывает: ряд обязан объяснить, почему он не бьётся.
+    /// Взводит ступень по результату разрешения ряда: `Ok` — готовим действие и
+    /// спрашиваем окном, `Err` — названный отказ ряда, `None` — клавиша здесь
+    /// вообще ни к чему. В окне пустого отказа не бывает: ряд обязан объяснить,
+    /// почему он не бьётся.
     fn stage(&mut self, target: Option<Result<control::Action, String>>) {
         match target {
-            Some(Ok(action)) => self.set_pending(Some(Pending::Staged(action))),
+            Some(Ok(action)) => {
+                self.set_pending(Some(Pending::Staged(action)));
+                // Окно, а не строка состояния: подтверждать то, что не дочитано,
+                // — это не подтверждение.
+                self.dialog = Some(Dialog::Confirm);
+            }
             Some(Err(why)) => {
                 self.pending = None;
-                self.say(why, Tone::Warn);
+                self.refuse(why);
             }
             None => self.set_pending(None),
         }
@@ -704,6 +795,23 @@ impl App {
     }
 
     /// Мягкая ступень на текущем ряду.
+    /// Разрешитель ряда ответил `None` — это не «такой клавиши тут нет», а «ряд не
+    /// даёт цели»: две разные вещи, и называться они обязаны по-разному. Молча
+    /// проглотить удар значило бы отправить человека искать клавишу, которая есть.
+    fn spoken(
+        key: char,
+        found: Option<control::Action>,
+    ) -> Option<Result<control::Action, String>> {
+        found.map(Ok).or_else(|| {
+            view::step_name(key).map(|name| {
+                Err(crate::i18n::fill(
+                    crate::t!("{}: этот ряд не даёт цели для ступени"),
+                    &[&name],
+                ))
+            })
+        })
+    }
+
     fn soft_step(&self, code: KeyCode) -> Option<Result<control::Action, String>> {
         let key = match code {
             KeyCode::Char(k) => k,
@@ -721,24 +829,599 @@ impl App {
         }
         match (code, self.plane) {
             (KeyCode::Char('s'), Plane::Processes) => {
-                control::stop_toggle(&self.snap, self.sel).map(Ok)
+                Self::spoken('s', control::stop_toggle(&self.snap, self.sel))
             }
-            (KeyCode::Char('o'), Plane::Processes) => {
-                control::chill_target(&self.snap, self.sel).map(Ok)
+            (KeyCode::Char('m'), Plane::Processes) => {
+                Self::spoken('m', control::chill_target(&self.snap, self.sel))
             }
             (KeyCode::Char('p'), Plane::Processes) => {
-                control::pageout_target(&self.snap, self.sel).map(Ok)
+                Self::spoken('p', control::pageout_target(&self.snap, self.sel))
             }
-            (KeyCode::Char('f'), Plane::Cgroup) => {
-                control::freeze_toggle(&self.snap, self.sel, &self.cgroups).map(Ok)
+            (KeyCode::Char('f'), Plane::Cgroup) => Self::spoken(
+                'f',
+                control::freeze_toggle(&self.snap, self.sel, &self.cgroups),
+            ),
+            (KeyCode::Char('h'), Plane::Cgroup) => Self::spoken(
+                'h',
+                control::cap_target(&self.snap, self.sel, &self.cgroups),
+            ),
+            (KeyCode::Char('x'), Plane::Cgroup) => Self::spoken(
+                'x',
+                control::reclaim_target(&self.snap, self.sel, &self.cgroups),
+            ),
+            // «Чужая» клавиша больше не молчит и не притворяется местной. Раньше
+            // `f` на процессах уходила в `stage(None)` и отвечала «для этой строки
+            // такой ступени нет» — про ступень, о которой никто не спрашивал.
+            _ => view::step_name(key).map(|name| {
+                let key = key.to_string();
+                Err(crate::i18n::fill(
+                    crate::t!("{}: на этом ряду клавиша {} не применяется; ? покажет карту клавиш"),
+                    &[&name, &key],
+                ))
+            }),
+        }
+    }
+
+    // --- окно поверх экрана -----------------------------------------------------
+
+    /// Сказать причину. Ту, которую нижняя строка вмещает целиком, — в футер; ту,
+    /// которую не вмещает, — ещё и окном по центру: обрезанный по ширине экрана
+    /// отказ читается как другой отказ, а «не влезло» здесь не диагноз, а
+    /// потерянный диагноз.
+    fn refuse(&mut self, why: impl Into<String>) {
+        let why: String = why.into();
+        let tone = if why.starts_with("отказ") {
+            Tone::Warn
+        } else {
+            Tone::Muted
+        };
+        self.say(why.clone(), tone);
+        // Мера — свободные колонки нарисованного футера, а не половина полоски
+        // вкладок. Прежняя мера обещала футер отказу, который влезал в 75 колонок
+        // из 150, — а до места статуса в футере эти колонки не доживали, и
+        // английский отказ исчезал с экрана целиком, тогда как тот же отказ по-
+        // русски (87 колонок) честно раскрывался окном. Язык не должен решать,
+        // увидит ли человек причину.
+        if view::cols(&why) > self.geom.status_room {
+            self.dialog = Some(Dialog::Refusal(why));
+        }
+    }
+
+    /// Ступенька назад. Esc нигде не выходит из программы: раньше вне окна он
+    /// убивал процесс целиком, и путь наружу из дерева tmpfs стоил мониторинга.
+    fn back(&mut self) {
+        if self.du_shown().is_some() {
+            self.du_leave();
+        } else if self.win.is_some() {
+            self.close_domain();
+        } else {
+            self.say(crate::t!("здесь отступать некуда: выход — q"), Tone::Muted);
+        }
+    }
+
+    /// Снять взведённое и назвать, что именно снято: «действие снято» без имени
+    /// удара не отличается от «удара и не было».
+    fn cancel(&mut self) {
+        match self.pending.take() {
+            Some(p) => {
+                let what = p.prompt(self.dry_run);
+                self.say(
+                    crate::i18n::fill(crate::t!("снято: {}"), &[&what]),
+                    Tone::Muted,
+                )
             }
-            (KeyCode::Char('h'), Plane::Cgroup) => {
-                control::cap_target(&self.snap, self.sel, &self.cgroups).map(Ok)
+            None => self.say(crate::t!("снимать нечего"), Tone::Muted),
+        }
+    }
+
+    /// Ряд под курсором — заголовок окна. Берётся та же строка кадра, что человек
+    /// видит подсвеченной, а не пересобранное название: окно и экран обязаны
+    /// говорить об одном и том же объекте.
+    fn row_title(&self) -> String {
+        let g = self.grid();
+        row_lines(&g, 64)
+            .get(2 + self.sel)
+            .map(|s| s.trim_end().to_owned())
+            .unwrap_or_else(|| "?".to_owned())
+    }
+
+    /// Сколько рядов влезает в окно прокрутки. Пока кадр не нарисован, берём
+    /// разумный экран: тесты без отрисовки не должны падать в арифметику с нулём.
+    fn page_len(&self) -> usize {
+        self.geom.page.max(1)
+    }
+
+    /// PgUp/PgDn — страница, а не «четыре шага»: на списке в четыреста cgroup
+    /// колесом или стрелкой до нужной строки не доползти.
+    fn page(&mut self, delta: isize) {
+        let rows = self.selectable();
+        let step = self.page_len() as isize;
+        self.move_sel(delta.saturating_mul(step), rows);
+    }
+
+    /// Пункты правого клика. Разрешатели — те же `confirm_target`/`soft_step`, что
+    /// у клавиш: меню не может обещать действие, которого клавиша не сделает, и не
+    /// может ударить по ряду, который подсветила бы не клавиша.
+    fn menu(&self) -> view::Menu {
+        let mut items: Vec<view::MenuItem> = Vec::new();
+        let add = |key: char, items: &mut Vec<view::MenuItem>| {
+            let Some(name) = view::step_name(key) else {
+                return;
+            };
+            let step = if key == 'c' {
+                self.confirm_target()
+            } else {
+                self.soft_step(KeyCode::Char(key))
+            };
+            match step {
+                Some(Ok(a)) => items.push(view::MenuItem {
+                    key,
+                    what: format!("{name} — {}", a.describe()),
+                    tone: Tone::Warn,
+                    dead: false,
+                }),
+                // Мёртвый пункт остаётся в меню и говорит почему: скрыть его —
+                // значит оставить человека искать клавишу, которой нет. Причина
+                // сама начинается с имени ступени, и второй раз напечатать её —
+                // значит украсть у неё же место на строке.
+                Some(Err(why)) => {
+                    let said = why
+                        .strip_prefix(&format!("{name}: "))
+                        .is_some_and(|rest| !rest.is_empty());
+                    items.push(view::MenuItem {
+                        key,
+                        what: if said { why } else { format!("{name}: {why}") },
+                        tone: Tone::Blind,
+                        dead: true,
+                    })
+                }
+                None => {}
             }
-            (KeyCode::Char('x'), Plane::Cgroup) => {
-                control::reclaim_target(&self.snap, self.sel, &self.cgroups).map(Ok)
+        };
+        // Сначала навигация этого ряда, потом ступени: человек пришёл за «что
+        // сделать с этим рядом», а не за списком всех клавиш программы.
+        if self.du_shown().is_some() {
+            items.push(view::MenuItem {
+                key: '\r',
+                what: crate::t!("войти в каталог").to_owned(),
+                tone: Tone::Muted,
+                dead: false,
+            });
+            items.push(view::MenuItem {
+                key: '\u{8}',
+                what: crate::t!("наверх").to_owned(),
+                tone: Tone::Muted,
+                dead: false,
+            });
+            items.push(view::MenuItem {
+                key: 'e',
+                what: crate::t!("переснять это дерево").to_owned(),
+                tone: Tone::Muted,
+                dead: false,
+            });
+        }
+        if self.win.is_some() {
+            items.push(view::MenuItem {
+                key: 'i',
+                what: crate::t!("подробности ряда").to_owned(),
+                tone: Tone::Muted,
+                dead: false,
+            });
+        }
+        if self.plane == Plane::Cgroup {
+            items.push(view::MenuItem {
+                key: 'v',
+                what: if self.cgroups.flat {
+                    crate::t!("вид: дерево").to_owned()
+                } else {
+                    crate::t!("вид: плоский список").to_owned()
+                },
+                tone: Tone::Muted,
+                dead: false,
+            });
+        }
+        for k in ['c', 's', 'm', 'p', 'f', 'h', 'x'] {
+            add(k, &mut items);
+        }
+        view::Menu {
+            title: self.row_title(),
+            items,
+            sel: 0,
+        }
+    }
+
+    /// Исполнить пункт меню: тот же путь, что прошла бы клавиша. Само по себе
+    /// меню ничего не исполняет — ступень останавливается на окне подтверждения.
+    fn menu_fire(&mut self, i: usize) {
+        let Some(Dialog::Menu(m)) = &self.dialog else {
+            return;
+        };
+        let (key, dead, why) = match m.items.get(i) {
+            Some(it) => (it.key, it.dead, it.what.clone()),
+            None => return,
+        };
+        self.dialog = None;
+        if dead {
+            // Мёртвый пункт и есть отказ, напечатанный строкой. Строка могла
+            // свернуть хвост — а отказ, у которого отрезали причину, это отказ,
+            // который не прочитали. Поэтому произносим его целиком: короткая
+            // форма ляжет в футер, длинная раскроется окном.
+            self.refuse(why);
+            return;
+        }
+        match key {
+            '\r' if self.du_shown().is_some() => self.du_enter(),
+            '\r' => self.detail = !self.detail,
+            '\u{8}' => self.du_leave(),
+            'i' => self.detail = !self.detail,
+            // `v`/`o` — чистые клавишные обработчики: вызывать их тем же ударом
+            // дешевле, чем переписывать логику свёрток вторым местом.
+            'v' | 'o' => {
+                self.on_key(KeyCode::Char(key), KeyModifiers::NONE);
             }
-            _ => None,
+            'e' if self.du_shown().is_some() => self.du_rescan(),
+            'e' => {
+                self.open_domain();
+            }
+            'c' => {
+                let target = self.confirm_target();
+                self.stage(target);
+            }
+            other => {
+                let staged = self.soft_step(KeyCode::Char(other));
+                self.stage(staged);
+            }
+        }
+    }
+
+    /// Клавиша внутри окна. Возвращает `true`, если пора наружу.
+    fn on_dialog_key(&mut self, code: KeyCode) -> bool {
+        let dialog = match self.dialog.take() {
+            Some(d) => d,
+            None => return false,
+        };
+        match dialog {
+            Dialog::Confirm => match code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    // Окно закрыто, удар взведён — исполнит цикл: обработчик
+                    // клавиш обязан оставаться чистой функцией от снапшота.
+                    if let Some(Pending::Staged(a)) = self.pending.clone() {
+                        self.pending = Some(Pending::Armed(a));
+                    }
+                    false
+                }
+                // `c` внутри окна запрещена: этот удар она уже дала, а букве,
+                // которая то ли повторяет, то ли отменяет, нельзя владеть двумя
+                // ролями. Окно при этом остаётся — спрятать подтверждение за
+                // отказом значило бы заставить человека подтверждать вслепую.
+                KeyCode::Char('c') => {
+                    self.dialog = Some(Dialog::Confirm);
+                    self.say(
+                        crate::t!("удар уже взведён: y исполнит, u снимет, c здесь запрещена"),
+                        Tone::Warn,
+                    );
+                    false
+                }
+                _ => {
+                    self.pending = None;
+                    self.cancel();
+                    false
+                }
+            },
+            Dialog::Quit => {
+                if matches!(code, KeyCode::Char('y') | KeyCode::Enter) {
+                    return true;
+                }
+                self.say(crate::t!("выход отменён"), Tone::Muted);
+                false
+            }
+            Dialog::Refusal(_) | Dialog::Keys => false,
+            Dialog::Menu(mut m) => match code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    m.shift(1);
+                    self.dialog = Some(Dialog::Menu(m));
+                    false
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    m.shift(-1);
+                    self.dialog = Some(Dialog::Menu(m));
+                    false
+                }
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    let sel = m.sel;
+                    self.dialog = Some(Dialog::Menu(m));
+                    self.menu_fire(sel);
+                    false
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Экран → смысл. Всё из прямоугольников последнего кадра: клик не имеет права
+    /// выбрать ряд, который подсветился бы иначе.
+    fn hit(&self, x: u16, y: u16) -> Option<view::Hit> {
+        // Попадания по цифрам записаны отрезками по строке футера, поэтому проверка
+        // обязана смотреть и на row: иначе клик по любой строке в колонке цифры
+        // уехал бы на другую плоскость вместо того, чтобы выбрать ряд.
+        if let Some(t) = self.geom.tabs {
+            if y == t.y {
+                for &(a, b, ref hit) in &self.geom.hits {
+                    if x >= a && x < b {
+                        return Some(*hit);
+                    }
+                }
+            }
+        }
+        let table = self.geom.table?;
+        if y < table.y || y >= table.y + table.height {
+            return None;
+        }
+        // Верх рамки вместе с липкой шапкой — страница назад, нижняя рамка —
+        // вперёд: полосы рамки не скрывают данных, в отличие от ряда списка.
+        // Отдать под кнопку ряд данных значило бы потерять ровно ту строку, по
+        // которой человек собирался бить.
+        if y >= table.y + table.height.saturating_sub(1) {
+            return Some(view::Hit::Page(1));
+        }
+        let first = table.y + 3;
+        if y < first {
+            return Some(view::Hit::Page(-1));
+        }
+        let idx = self.viewport + usize::from(y - first);
+        if idx < self.selectable() {
+            Some(view::Hit::Row(idx))
+        } else {
+            None
+        }
+    }
+
+    /// Точка внутри открытого окна. Удар по окну не имеет права проходить сквозь
+    /// него к ряду, спрятанному под ним: человек целился в окно.
+    fn in_popup(&self, x: u16, y: u16) -> bool {
+        self.geom.popup.is_some_and(|r| {
+            x >= r.x
+                && x < r.x.saturating_add(r.width)
+                && y >= r.y
+                && y < r.y.saturating_add(r.height)
+        })
+    }
+
+    /// Пункт меню под курсором. Пункт обязан лежать ровно на своей строке — окно
+    /// меню для того и не переносит строки (`view::elide`), чтобы «третья строка»
+    /// значила «третий пункт», а не «куда-то сюда».
+    fn popup_item(&self, x: u16, y: u16) -> Option<usize> {
+        let rect = self.geom.popup?;
+        if !self.in_popup(x, y) {
+            return None;
+        }
+        let Dialog::Menu(menu) = self.dialog.as_ref()? else {
+            return None;
+        };
+        // Тело начинается на строке под рамкой, а нулевая строка тела — имя ряда,
+        // не пункт.
+        let i = usize::from(y).checked_sub(usize::from(rect.y) + 2)?;
+        menu.items.get(i).map(|_| i)
+    }
+
+    /// Мышь. Ничего не исполняет: выбор ряда, прокрутка, переход, вкладки и меню —
+    /// всё, на что имеет право удар.
+    ///
+    /// Возвращает решительно ничего, и это не лень: у клавиш возврат значит «выйти»,
+    /// и первое же колесо над окном, верни я `true` ради «обработано», честно
+    /// сворачивало приложение без единого слова. Выход живёт на клавиатуре, и пусть
+    /// мышь не сможет попросить его даже по ошибке.
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        if !self.mouse {
+            return;
+        }
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                // Терминал, шлющий ещё и релиз колеса (tmux шлёт), даёт на один
+                // щелчок два события: на `\e[<65;x;ym` crossterm отдаёт ровно тот же
+                // `ScrollDown`, что и на `M`, и отличить релиз на этом слое нельзя —
+                // в событии нет ни времени, ни знака press/release. Шаг станет двумя
+                // щелчками. Гасить повторы таймером хуже: настоящий быстрый скролл
+                // приходит теми же парами за десятки миллисекунд, и он прав.
+                let dir = if m.kind == MouseEventKind::ScrollUp {
+                    -1
+                } else {
+                    1
+                };
+                // Колесо над окном меню двигает выбор в окне, а не список за ним:
+                // иначе `›` показывает пункт, до которого колесо не дотянулось, а
+                // обещанные в окне «стрелки — выбор» оказываются клавиатурной
+                // привилегией.
+                if let Some(Dialog::Menu(mut menu)) = self.dialog.take() {
+                    if self.in_popup(m.column, m.row) {
+                        menu.shift(i32::try_from(dir).unwrap_or(1));
+                        self.dialog = Some(Dialog::Menu(menu));
+                        return;
+                    }
+                    self.dialog = Some(Dialog::Menu(menu));
+                }
+                let rows = self.selectable();
+                self.move_sel(dir * WHEEL_ROWS, rows);
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                let back = m.kind == MouseEventKind::ScrollLeft;
+                if self.win.is_some() {
+                    self.shift_tab(if back { -1 } else { 1 });
+                } else {
+                    self.cycle_plane(back);
+                }
+            }
+            MouseEventKind::Down(button) => {
+                let right = button == MouseButton::Right;
+                // Удар по открытому окну не проходит сквозь него к ряду за окном.
+                // Пункт меню под курсором равен нажатию его клавиши — то есть
+                // раскрывает подтверждение, а не исполняет; правая кнопка пункт не
+                // выбирает: её дело было меню открыть.
+                if self.in_popup(m.column, m.row) {
+                    let item = if right {
+                        None
+                    } else {
+                        self.popup_item(m.column, m.row)
+                    };
+                    if let Some(i) = item {
+                        self.menu_fire(i);
+                    }
+                    return;
+                }
+                match self.hit(m.column, m.row) {
+                    Some(view::Hit::Row(i)) if right => {
+                        self.pending = None;
+                        self.sel = i;
+                        let rows = self.selectable();
+                        self.clamp_sel(rows);
+                        let menu = self.menu();
+                        self.dialog = Some(Dialog::Menu(menu));
+                    }
+                    Some(view::Hit::Row(i)) => {
+                        let double = self
+                            .last_click
+                            .is_some_and(|(prev, at)| prev == i && at.elapsed() < DOUBLE_CLICK);
+                        self.last_click = Some((i, Instant::now()));
+                        self.sel = i;
+                        let rows = self.selectable();
+                        self.clamp_sel(rows);
+                        if double {
+                            if self.du_shown().is_some() {
+                                self.du_enter();
+                            } else {
+                                self.detail = !self.detail;
+                            }
+                        }
+                    }
+                    Some(view::Hit::Plane(_)) | Some(view::Hit::Tab(_)) if right => {
+                        self.dialog = None;
+                    }
+                    Some(view::Hit::Plane(i)) => {
+                        if let Some(&p) = Plane::ALL.get(i) {
+                            self.set_plane(p);
+                        }
+                    }
+                    Some(view::Hit::Tab(i)) => {
+                        self.set_tab(i);
+                    }
+                    Some(view::Hit::Page(dir)) => self.page(i64::from(dir) as isize),
+                    None if self.dialog.is_some() => {
+                        // Клик мимо окна закрывает его; подтверждение при этом
+                        // снимается, а не живёт под следующими кликами.
+                        if matches!(self.dialog, Some(Dialog::Confirm)) {
+                            self.pending = None;
+                        }
+                        self.dialog = None;
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Карта клавиш того, что сейчас на экране (`?`). Подпись футера — та же, что
+    /// здесь: если ряд куда-то ведёт, он обязан быть в обоих списках.
+    fn keys_lines(&self) -> Vec<Toned> {
+        let mut out: Vec<Toned> = Vec::new();
+        for (key, what) in [
+            ("j/k ↑/↓", crate::t!("ряд выше/ниже")),
+            ("PgUp/PgDn", crate::t!("страница")),
+            ("g/G", crate::t!("первый ряд / последний")),
+            ("1..6 / Tab", crate::t!("плоскости")),
+            ("i", crate::t!("подробности ряда")),
+            ("c", crate::t!("ступень: окно, затем y")),
+            ("y", crate::t!("исполнить взведённое")),
+            ("u", crate::t!("снять взведённое")),
+            ("d", crate::t!("dry-run ↔ боевой режим")),
+            ("z", crate::t!("откатить последний обратимый шаг")),
+            ("r", crate::t!("обновить снимок")),
+            ("t / l", crate::t!("палитра / язык")),
+            ("Esc", crate::t!("шаг назад: дерево → окно → верх")),
+            (
+                "q",
+                crate::t!("выход (с подтверждением, если что-то взведено)"),
+            ),
+            ("Ctrl+C", crate::t!("выход")),
+        ] {
+            out.push(Toned::new(
+                // Тире между клавишей и её именем — пунктуация, а не фраза: как
+                // перевод ни подставь, запись «ключ == значение» ничего не меняет.
+                format!("{key} — {what}"),
+                Tone::Text,
+            ));
+        }
+        let steps = self.plane.steps_hint();
+        if !steps.is_empty() {
+            out.push(Toned::new(
+                crate::i18n::fill(crate::t!("ряды этой плоскости: {}"), &[&steps.to_owned()]),
+                Tone::Ok,
+            ));
+        }
+        if !self.plane.peek_hint().is_empty() {
+            out.push(Toned::new(self.plane.peek_hint().to_owned(), Tone::Ok));
+        }
+        if self.du_shown().is_some() {
+            out.push(Toned::new(view::du_steps().to_owned(), Tone::Ok));
+        }
+        if self.mouse {
+            out.push(Toned::new(
+                crate::t!(
+                    "колесо — ряды · клик — выбрать · двойной клик — войти · правая кнопка — меню"
+                ),
+                Tone::Muted,
+            ));
+        } else {
+            out.push(Toned::new(
+                crate::t!("мышь выключена (--no-mouse)"),
+                Tone::Blind,
+            ));
+        }
+        out.push(Toned::new(
+            crate::t!("любая клавиша закроет это окно"),
+            Tone::Muted,
+        ));
+        out
+    }
+
+    /// Что показать в окне. Строки уже с тонами: окно не решает, что страшно, оно
+    /// только переносит туда то, что решил ряд.
+    fn dialog_lines(&self) -> Vec<Toned> {
+        match &self.dialog {
+            None => Vec::new(),
+            Some(Dialog::Confirm) => match &self.pending {
+                Some(p) => view::confirm_lines(&p.clone(), self.dry_run),
+                // Пустое модальное окно — тюрьма без стен: показать подтверждение
+                // без взведённого удара нечего, и окно обязано сказать это, а не
+                // встать посреди экрана чистой рамкой.
+                None => vec![Toned::new(
+                    crate::t!("взведённого удара нет — окно закрыто по любой клавише"),
+                    Tone::Warn,
+                )],
+            },
+            Some(Dialog::Refusal(why)) => view::refusal_lines(why),
+            Some(Dialog::Quit) => view::quit_lines(
+                match &self.pending {
+                    Some(p) => Some(p.action()),
+                    None => None,
+                },
+                self.journal.entries.len(),
+                self.engine.revert_count(),
+            ),
+            Some(Dialog::Keys) => self.keys_lines(),
+            Some(Dialog::Menu(m)) => view::menu_lines(m),
+        }
+    }
+
+    fn dialog_title(&self) -> String {
+        match &self.dialog {
+            Some(Dialog::Confirm) => format!(" {} ", crate::t!("подтверждение")),
+            // Признак отказа не локализуется: по нему решается и код возврата.
+            Some(Dialog::Refusal(_)) => " отказ ".to_owned(),
+            Some(Dialog::Quit) => format!(" {} ", crate::t!("выход")),
+            Some(Dialog::Keys) => format!(" {} ", crate::t!("клавиши")),
+            Some(Dialog::Menu(_)) => format!(" {} ", crate::t!("меню ряда")),
+            None => String::new(),
         }
     }
 
@@ -820,6 +1503,27 @@ impl App {
             "\u{1}{}\u{1}{:?}\u{1}{pending}",
             self.status, self.status_tone
         );
+        // Окно — часть картины мира: два состояния, отличающиеся только открытым
+        // подтверждением, обязаны давать разные подписи, иначе «пропустить кадр»
+        // означало бы «не показать подтверждение».
+        if let Some(d) = &self.dialog {
+            let _ = write!(
+                s,
+                "\u{1}dlg={}",
+                match d {
+                    Dialog::Confirm => "confirm".to_owned(),
+                    Dialog::Refusal(t) => format!("refusal:{t}"),
+                    Dialog::Quit => "quit".to_owned(),
+                    Dialog::Keys => "keys".to_owned(),
+                    Dialog::Menu(m) => format!(
+                        "menu:{}:{}:{}",
+                        m.sel,
+                        m.title,
+                        m.items.iter().map(|i| i.what.len()).sum::<usize>()
+                    ),
+                }
+            );
+        }
         s
     }
 
@@ -894,6 +1598,11 @@ impl App {
             return;
         };
         self.pending = None;
+        // Окно подтверждения держалось ради этого удара; после него оно должно
+        // уйти, иначе итог действия утонет в собственном подтверждении.
+        if matches!(self.dialog, Some(Dialog::Confirm)) {
+            self.dialog = None;
+        }
         let out = self.engine.run(&action, self.dry_run);
         let tone = outcome_tone(&out);
         self.status = out.to_string();
@@ -1003,6 +1712,10 @@ impl App {
         // Сменили плоскость — окно домена закрыто: оно относится к одному домену
         // namespaces и на другой плоскости показало бы чужие данные.
         self.win = None;
+        // Модальное окно относится к ряду прежней плоскости: оставить его висеть
+        // над другим списком — значит просить подтвердить то, чего человек уже не
+        // видит.
+        self.dialog = None;
         self.plane = plane;
         self.sel = 0;
         self.viewport = 0;
@@ -1016,20 +1729,37 @@ impl App {
     /// `true` — выход.
     pub fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
+            // Ctrl+C — аварийный выход, и требовать от него второго нажатия нельзя.
+            // Но и молча съесть взведённый удар он не вправе: показываем, что
+            // теряется, и требуем повторного сигнала.
+            if self.pending.is_some() && !matches!(self.dialog, Some(Dialog::Quit)) {
+                self.dialog = Some(Dialog::Quit);
+                return false;
+            }
             return true;
+        }
+        // Окно модальное: пока оно открыто, клавиши принадлежат ему. Отказ и
+        // справка закрываются любой клавишей, подтверждение — только `y`.
+        if self.dialog.is_some() {
+            return self.on_dialog_key(code);
         }
         let rows = self.selectable();
         match code {
-            KeyCode::Char('q') => true,
-            // Esc из окна — назад к спискам, а не выход из программы: окно модальное,
-            // и пользователю нужен путь наружу, не теряя запущенный мониторинг.
-            KeyCode::Esc => {
-                if self.win.is_some() {
-                    self.close_domain();
+            KeyCode::Char('q') => {
+                if self.pending.is_some() {
+                    self.dialog = Some(Dialog::Quit);
                     false
                 } else {
                     true
                 }
+            }
+            // Esc — шаг назад, а не выход из программы: дерево → список
+            // filesystem'ов → закрыть окно домена → «дальше некуда». Выходит `q`.
+            // Раньше Esc вне окна убивал процесс целиком, и путь наружу из дерева
+            // стоил пользователю запущенного мониторинга.
+            KeyCode::Esc => {
+                self.back();
+                false
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.move_sel(1, rows);
@@ -1037,6 +1767,22 @@ impl App {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.move_sel(-1, rows);
+                false
+            }
+            // Страница — ровно окно прокрутки, а не «десять строк»: список из
+            // четырёхсот cgroup стрелкой не листают.
+            KeyCode::PageDown => {
+                self.page(1);
+                false
+            }
+            KeyCode::PageUp => {
+                self.page(-1);
+                false
+            }
+            // Карта клавиш текущего контекста: ряды этой плоскости, навигация
+            // дерева, окна и мыши. Подсказка внизу строит тот же список.
+            KeyCode::Char('?') => {
+                self.dialog = Some(Dialog::Keys);
                 false
             }
             KeyCode::Char('g') | KeyCode::Home => {
@@ -1101,12 +1847,27 @@ impl App {
                 self.say("действие снято", Tone::Muted);
                 false
             }
-            // `c` — единственная разрушающая клавиша: staged → armed → исполняется в цикле.
+            // `c` — единственная разрушающая клавиша, и она больше не «второе
+            // нажатие той же буквы»: `c` готовит удар и открывает окно, где видно
+            // адресат, эффект и обратимость; `y` исполняет. Прежний ритуал `c`→`c`
+            // подтверждал то, чего человек не дочитал: фраза не влезала в строку
+            // состояния и обрезалась по ширине терминала.
             KeyCode::Char('c') => {
                 match self.pending.take() {
                     None => self.stage(self.confirm_target()),
-                    Some(Pending::Staged(a)) => self.set_pending(Some(Pending::Armed(a))),
-                    Some(p @ Pending::Armed(_)) => self.set_pending(Some(p)),
+                    // Окно уже открыто — значит `c` нажали второй раз. Внутри окна
+                    // `c` запрещена намеренно: две одинаковые клавиши подряд это и
+                    // был тот самый невнимательный удар.
+                    Some(p @ Pending::Staged(_)) => {
+                        self.pending = Some(p);
+                        self.dialog = Some(Dialog::Confirm);
+                    }
+                    Some(p @ Pending::Armed(_)) => {
+                        self.pending = Some(p);
+                        self.refuse(crate::t!(
+                            "удар уже взведён: исполняет y, снимает u — вторая `c` ничего не добавляет"
+                        ));
+                    }
                 }
                 false
             }
@@ -1190,12 +1951,15 @@ impl App {
                 false
             }
             // Мягкие ступени лестницы: клавиша только готовит действие, подтверждение
-            // по-прежнему `c`. `s` — стоп/продолжить, `f` — заморозка cgroup,
-            // `h` — потолок memory.high, `x` — memory.reclaim, `o`/`p` — остудить и
-            // выгрузить страницы процесса (мёртвая ступень откажет на валидации).
+            // по-прежнему в окне (`c` → `y`). `s` — стоп/продолжить, `f` — заморозка
+            // cgroup, `h` — потолок memory.high, `x` — memory.reclaim, `m`/`p` —
+            // остудить и выгрузить страницы процесса (мёртвая ступень откажет на
+            // валидации). `o` из этого списка уехала на `m`: в дереве cgroup она
+            // сворачивает ветку, и одна буква на два ряда не имеет права.
             // В окне домена те же клавиши работают над процессом домена: ряд окна
             // называется тем же адресом, что и ряд плоскости.
             KeyCode::Char('s')
+            | KeyCode::Char('m')
             | KeyCode::Char('f')
             | KeyCode::Char('h')
             | KeyCode::Char('x')
@@ -1513,7 +2277,23 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 
     let muted = Style::default().fg(th.muted);
+    // Нижняя строка — не только подпись, но и мышиная цель: клики по цифрам
+    // плоскостей и вкладок опознаются по колонкам, которые мы считаем ровно так
+    // же, как рисует ratatui. Расхождение here = клик не туда.
     let mut spans: Vec<Span> = Vec::new();
+    let mut hits: Vec<(u16, u16, view::Hit)> = Vec::new();
+    let mut x = tabs.x;
+    let mut push =
+        |spans: &mut Vec<Span>, x: &mut u16, text: String, hit: Option<view::Hit>, style: Style| {
+            // Колонки, не символы: китайская подпись шире вдвое, и счётчик по
+            // символам отправил бы клик по вкладке `6` в вкладку `5`.
+            let n = view::cols(&text) as u16;
+            if let Some(h) = hit {
+                hits.push((*x, x.saturating_add(n), h));
+            }
+            *x = x.saturating_add(n);
+            spans.push(Span::styled(text, style));
+        };
     // Подписи внизу описывают то, что на экране: открытое окно — это свои вкладки и
     // свои ступени, а не плоскости, которых под окном сейчас не видно.
     // Ручной режим обязан быть видно без подсказки, и потому — в самом начале
@@ -1522,12 +2302,15 @@ fn draw(f: &mut Frame, app: &mut App) {
     // хвосте строки метку съела бы отсечка на узком терминале — ровно там, где она
     // и нужна. Стиль как у выбранной вкладки: это факт о экране, а не справка.
     if let Some(note) = app.cadence.note() {
-        spans.push(Span::styled(
+        push(
+            &mut spans,
+            &mut x,
             format!(" {note} ·"),
+            None,
             Style::default()
                 .fg(th.header)
                 .add_modifier(th.header_modifier),
-        ));
+        );
     }
     if let Some(w) = &app.win {
         for (i, t) in view::InsideTab::ALL.iter().enumerate() {
@@ -1538,13 +2321,25 @@ fn draw(f: &mut Frame, app: &mut App) {
             } else {
                 muted
             };
-            spans.push(Span::styled(format!(" {} {} ", i + 1, t.title()), style));
-            spans.push(Span::styled(" ", muted));
+            push(
+                &mut spans,
+                &mut x,
+                format!(" {} {} ", i + 1, t.title()),
+                Some(view::Hit::Tab(i)),
+                style,
+            );
+            push(&mut spans, &mut x, " ".to_owned(), None, muted);
         }
-        spans.push(Span::styled("· Tab вкладки · Esc назад ", muted));
+        push(
+            &mut spans,
+            &mut x,
+            "· Tab вкладки · Esc назад ".to_owned(),
+            None,
+            muted,
+        );
         let steps = w.tab.steps_hint();
         if !steps.is_empty() {
-            spans.push(Span::styled(format!("· {steps} "), muted));
+            push(&mut spans, &mut x, format!("· {steps} "), None, muted);
         }
     } else {
         for (i, p) in Plane::ALL.iter().enumerate() {
@@ -1555,56 +2350,151 @@ fn draw(f: &mut Frame, app: &mut App) {
             } else {
                 muted
             };
-            spans.push(Span::styled(format!(" {} {} ", i + 1, p.title()), style));
-            spans.push(Span::styled(" ", muted));
+            push(
+                &mut spans,
+                &mut x,
+                format!(" {} {} ", i + 1, p.title()),
+                Some(view::Hit::Plane(i)),
+                style,
+            );
+            push(&mut spans, &mut x, " ".to_owned(), None, muted);
         }
         let steps = app.plane.steps_hint();
         if !steps.is_empty() {
-            spans.push(Span::styled(format!("· {steps} · "), muted));
+            push(&mut spans, &mut x, format!("· {steps} · "), None, muted);
         }
         let peek = app.plane.peek_hint();
         if !peek.is_empty() {
-            spans.push(Span::styled(format!("· {peek} "), muted));
+            push(&mut spans, &mut x, format!("· {peek} "), None, muted);
         }
     }
-    spans.push(Span::styled("· c ", muted));
-    spans.push(Span::styled(
+    // Единственная точка, где обещана справка: рядовые подсказки перечисляют
+    // ступени, карта клавиш — всё остальное.
+    push(&mut spans, &mut x, "· ? ".to_owned(), None, muted);
+    // Всё, что ниже, — тоже строка, и счётчик обязан идти вместе с краской:
+    // проигнорированный здесь кусок крадёт у статуса колонки, которых тот и не
+    // видел, и отказ уезжает в окно там, где футер ещё что-то вмещал (или
+    // наоборот — молча теряет хвост там, где счётчик обещал место).
+    push(&mut spans, &mut x, "· c ".to_owned(), None, muted);
+    push(
+        &mut spans,
+        &mut x,
         if app.dry_run {
-            "(dry-run)"
+            "(dry-run)".to_owned()
         } else {
-            "БОЕВОЙ"
+            "БОЕВОЙ".to_owned()
         },
+        None,
         th.style(if app.dry_run {
             Tone::Muted
         } else {
             Tone::Danger
         }),
-    ));
-    spans.push(Span::styled(" · t ", muted));
-    spans.push(Span::styled(
+    );
+    push(&mut spans, &mut x, " · t ".to_owned(), None, muted);
+    push(
+        &mut spans,
+        &mut x,
         th.name.to_string(),
+        None,
         Style::default().fg(th.title),
-    ));
+    );
     // Язык на панели всегда, а не только сразу после `l`: пока каталог пуст,
     // экран на `en` выглядит русским, и без метки человек не отличил бы
     // «включили английский» от «перевели на английский».
-    spans.push(Span::styled(format!(" · l {} ", app.lang), muted));
-    spans.push(Span::styled(
-        format!(" · {}/{} · ", app.sel + 1, data_rows),
+    push(
+        &mut spans,
+        &mut x,
+        format!(" · l {} ", app.lang),
+        None,
         muted,
-    ));
+    );
+    push(
+        &mut spans,
+        &mut x,
+        format!(" · {}/{} · ", app.sel + 1, data_rows),
+        None,
+        muted,
+    );
+    // Что останется статусу — надо записать ДО того, как он напечатан: футер
+    // режет хвост молча, и «вмещается» на глазок по половине строки означает
+    // «исчезнет» ровно на тех терминалах, где человек и сидит.
+    app.geom.status_room = usize::from(tabs.right().saturating_sub(x));
     spans.push(Span::styled(app.status.clone(), th.style(app.status_tone)));
     f.render_widget(Line::from(spans), tabs);
+
+    // Геометрию сохраняем после того, как всё нарисовано, теми же прямоугольниками,
+    // что ушли в `render_widget`: hit-test и PgDn обязаны видеть ровно тот кадр,
+    // который человек видит.
+    app.geom.table = Some(table);
+    app.geom.tabs = Some(tabs);
+    app.geom.page = rows_h;
+    app.geom.hits = hits;
+    app.geom.popup = None;
+
+    // Окно — поверх всего, и рисуется последним: всё остальное под ним уже своих
+    // тонов не переживёт.
+    if app.dialog.is_some() {
+        let lines = app.dialog_lines();
+        let title = app.dialog_title();
+        let width = lines
+            .iter()
+            .map(|l| view::cols(&l.text))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(2);
+        let rect = popup_rect(lines.len(), width, area);
+        // Окно меню кликабельно, поэтому его строки не переносятся, а сворачиваются:
+        // пункт обязан лежать ровно на предсказуемой строке, иначе удар по третьему
+        // пункту попал бы по четвёртому. Неприкасаемые окна переносятся свободно —
+        // им важна полнота текста, а не геометрия.
+        let clickable = matches!(app.dialog, Some(Dialog::Menu(_)));
+        let inner = usize::from(rect.width.saturating_sub(2));
+        let body: Vec<Line> = lines
+            .iter()
+            .map(|l| {
+                let text = if clickable {
+                    view::elide(&l.text, inner)
+                } else {
+                    l.text.clone()
+                };
+                Line::from(vec![Span::styled(text, th.style(l.tone))])
+            })
+            .collect();
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(th.selected(Tone::Header))
+            .title_style(th.title_style());
+        let para = Paragraph::new(body).block(block);
+        let para = if clickable {
+            para
+        } else {
+            para.wrap(ratatui::widgets::Wrap { trim: true })
+        };
+        f.render_widget(Clear, rect);
+        f.render_widget(para, rect);
+        app.geom.popup = Some(rect);
+    }
 }
 
-fn setup() -> Result<Terminal<CrosstermBackend<Stdout>>> {
+/// Мышь по умолчанию включена: колесо и клик — единственный способ пролистать
+/// список в четыреста cgroup без отрыва от дела. `--no-mouse` оставляет мышью
+/// терминалу (копирование текста мышью без Shift — тот же случай).
+fn setup(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    if mouse {
+        execute!(stdout, EnableMouseCapture)?;
+    }
     Ok(Terminal::new(CrosstermBackend::new(stdout))?)
 }
 
-fn teardown(term: &mut Terminal<CrosstermBackend<Stdout>>) {
+fn teardown(term: &mut Terminal<CrosstermBackend<Stdout>>, mouse: bool) {
+    if mouse {
+        let _ = execute!(term.backend_mut(), DisableMouseCapture);
+    }
     let _ = term.show_cursor();
     let _ = disable_raw_mode();
     let _ = execute!(term.backend_mut(), LeaveAlternateScreen);
@@ -1671,6 +2561,13 @@ const REFRESH_MAX: Duration = Duration::from_secs(60);
 /// ничего не стоит, зато не зависит от того, как crossterm переносит бесконечность
 /// в миллисекунды `poll(2)`.
 const POLL_SLICE: Duration = Duration::from_secs(1);
+/// Окно двойного клика. Терминал считает `DoubleClick` не везде (xterm шлёт два
+/// отдельных `Down`), поэтому собственный таймер надёжнее обещаний эмулятора.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// На сколько рядов катит колесо за один щелчок. Терминал не различает силу удара:
+/// щелчок есть щелчок, а ползти по списку в четыреста cgroup по одному ряду —
+/// значит отправить человека назад на стрелки.
+const WHEEL_ROWS: isize = 3;
 
 /// Пока кадр не меняется, обход `/proc` дорожает вдвое за пропуск (при шаге 10 с —
 /// 10→20→40→60): дороже обхода в цикле ничего нет, а платить ему за отсутствие
@@ -1690,10 +2587,11 @@ fn backoff(skips: u32, interval: Duration) -> Duration {
 /// будильник совсем: данные придут только по `r`, и режим подписан в строке
 /// состояния. `event::poll` возвращается на первой же клавише, поэтому отзывчивость
 /// от ожидания не страдает.
-pub fn run(theme: Theme, cadence: Cadence) -> Result<()> {
+pub fn run(theme: Theme, cadence: Cadence, mouse: bool) -> Result<()> {
     let mut app = App::with_theme(crate::ledger::snapshot()?, theme);
     app.cadence = cadence;
-    let mut term = setup()?;
+    app.mouse = mouse;
+    let mut term = setup(mouse)?;
     let mut last_sig = String::new();
     let mut skips = 0u32;
     // Первый снимок уже снят в `App::new`, поэтому следующий — через полный интервал,
@@ -1728,6 +2626,14 @@ pub fn run(theme: Theme, cadence: Cadence) -> Result<()> {
                     skips = 0;
                     next = cadence.step().map(|step| Instant::now() + step);
                 }
+                Event::Mouse(m) => {
+                    // Мышь — только выбор и навигация: исполнить удар она не имеет
+                    // права, он всё так же проходит через окно подтверждения. И
+                    // выйти ударом нельзя тоже — у обработчика на то нет возврата.
+                    app.on_mouse(m);
+                    skips = 0;
+                    next = cadence.step().map(|step| Instant::now() + step);
+                }
                 Event::Resize(_, _) => {}
                 _ => {}
             }
@@ -1743,7 +2649,7 @@ pub fn run(theme: Theme, cadence: Cadence) -> Result<()> {
                 .map(|step| Instant::now() + backoff(skips, step));
         }
     };
-    teardown(&mut term);
+    teardown(&mut term, mouse);
     result
 }
 
@@ -1752,6 +2658,7 @@ mod tests {
     use super::*;
     use crate::view::fixture::snapshot;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::CellWidth;
     use ratatui::style::{Color, Modifier};
 
     fn app() -> App {
@@ -1944,9 +2851,12 @@ mod tests {
         assert!(lines[2].ends_with('…'));
     }
 
-    /// Разрушающая клавиша не имеет права сработать с одного нажатия.
+    /// Разрушающая клавиша не имеет права сработать с одного нажатия — и не имеет
+    /// права подтверждаться повторным нажатием той же буквы: человек обязан дочитать
+    /// окно, а не считать удары. Поэтому `c` готовит удар и открывает окно, а
+    /// исполняет его отдельная `y`.
     #[test]
-    fn test_destructive_key_needs_two_presses_and_dry_run_never_claims_ok() {
+    fn test_destructive_key_stages_a_window_and_y_arms_it() {
         let mut a = app();
         a.set_plane(Plane::Processes);
         assert!(a.pending.is_none());
@@ -1955,11 +2865,36 @@ mod tests {
             matches!(a.pending, Some(control::Pending::Staged(_))),
             "первое нажатие только показывает план"
         );
+        assert!(
+            matches!(a.dialog, Some(Dialog::Confirm)),
+            "план обязан открыться окном посреди экрана, а не строкой статуса"
+        );
+        // Повтор `c` над окном — запрещённый удар: не исполняет, не снимает, только
+        // отказывается словами, и окно остаётся открытым (спрятать подтверждение за
+        // отказом — значит заставить человека подтверждать вслепую). Иначе `c`
+        // владела бы двумя смыслами сразу.
         a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
         assert!(
-            matches!(a.pending, Some(control::Pending::Armed(_))),
-            "второе — взводит"
+            matches!(a.dialog, Some(Dialog::Confirm)),
+            "окно подтверждения не имеет права закрываться запрещённым ударом: {:?}",
+            a.dialog
         );
+        assert!(
+            matches!(a.pending, Some(control::Pending::Staged(_))),
+            "отказ не снимает взведённый план"
+        );
+        assert!(
+            a.status.contains("запрещена"),
+            "отказ обязан назвать клавишу: {}",
+            a.status
+        );
+        assert!(a.journal.entries.is_empty(), "и тем более не исполняет");
+        a.on_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(
+            matches!(a.pending, Some(control::Pending::Armed(_))),
+            "`y` взводит"
+        );
+        assert!(a.dialog.is_none(), "окно закрыто — нечего держать открытым");
         a.fire();
         assert!(
             a.pending.is_none(),
@@ -1974,11 +2909,13 @@ mod tests {
         );
     }
 
-    /// `o`/`p` — мягкие ступени над процессом. До этих клавиш `MADV_PAGEOUT` был
+    /// `m`/`p` — мягкие ступени над процессом. До этих клавиш `MADV_PAGEOUT` был
     /// достижим только из тестов: ступень в лестнице числилась, а входа в неё не было.
+    /// `o` здесь не участвует намеренно: одна буква не может значить «остудить» над
+    /// процессом и «свернуть» над cgroup — остужение уехало на `m`.
     #[test]
     fn test_soft_page_steps_stage_the_selected_process() {
-        for (key, want) in [('o', "MADV_COLD"), ('p', "MADV_PAGEOUT")] {
+        for (key, want) in [('m', "MADV_COLD"), ('p', "MADV_PAGEOUT")] {
             let mut a = app();
             a.set_plane(Plane::Processes);
             a.on_key(KeyCode::Char(key), KeyModifiers::NONE);
@@ -1995,19 +2932,25 @@ mod tests {
             );
             assert_eq!(a.status_tone, Tone::Warn, "подготовка в dry-run не красная");
             assert!(
-                a.status.contains("повтори"),
-                "нужно подтверждение: {}",
+                a.status.contains("y исполнит"),
+                "нужно подтверждение, и оно обязано назвать клавишу: {}",
                 a.status
+            );
+            assert!(
+                matches!(a.dialog, Some(Dialog::Confirm)),
+                "`{key}` готовит удар и открывает окно: {:?}",
+                a.dialog
             );
         }
     }
 
-    /// Ступень над процессом нельзя вызвать над cgroup: вместо выдуманного действия —
-    /// честное «здесь такой ступени нет». `o` на cgroup — не процессная ступень, а
-    /// сворачивание ветки, поэтому её здесь нет намеренно.
+    /// Ступень над процессом нельзя вызвать над балансом, и «чужая» клавиша обязана
+    /// назвать своё имя и имя ряда, а не молчать и не врать про «такую ступень»:
+    /// `o` на cgroup — сворачивание ветки, на балансе её нет, и человек обязан
+    /// понять, что именно он нажал.
     #[test]
     fn test_page_steps_refuse_a_plane_without_a_process() {
-        for key in ['s', 'o', 'p'] {
+        for key in ['s', 'm', 'o', 'p'] {
             let mut a = app();
             a.set_plane(Plane::Balance);
             a.on_key(KeyCode::Char(key), KeyModifiers::NONE);
@@ -2016,8 +2959,13 @@ mod tests {
                 "`{key}` не придумывает цель на балансе"
             );
             assert!(
-                a.status.contains("нет"),
-                "отказ обязан быть объяснён: {}",
+                a.status.contains("не применяется") && a.status.contains('?'),
+                "отказ обязан назвать клавишу и указать на карту: {}",
+                a.status
+            );
+            assert!(
+                !a.status.starts_with(':'),
+                "отказ обязан назвать ряд: {}",
                 a.status
             );
         }
@@ -2387,6 +3335,33 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// Сколько колонок нижней строки кадра занято краской. Буфер хранит продолжение
+    /// широкого символа отдельной клеткой с пробелом, и склейка `symbol()` в
+    /// `screen` приписывает каждому иероглифу лишнюю колонку; здесь считаем клетками
+    /// так же, как печатает себя сам `Buffer` — шириной клетки и пропуском тех, что
+    /// она заняла. Пустой считается клетка, не тронутая стилем: пробел внутри
+    /// подписи нарисован и стоит своей колонки.
+    fn painted_cols(app: &mut App, w: u16, h: u16) -> usize {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let frame = term.draw(|f| draw(f, app)).unwrap();
+        let cells = frame.buffer.content();
+        let row = &cells[(h as usize - 1) * w as usize..][..w as usize];
+        let mut end = 0usize;
+        let mut covered = 0usize;
+        for (i, c) in row.iter().enumerate() {
+            if covered > 0 {
+                covered -= 1;
+                continue;
+            }
+            let n = usize::from(c.cell_width()).max(1);
+            covered = n - 1;
+            if c.fg != Color::Reset {
+                end = i + n;
+            }
+        }
+        end
     }
 
     /// Цвет первого символа первого вхождения `needle`. Индекс — в символах, а не в
@@ -2880,11 +3855,16 @@ mod tests {
             "c над процессом домена взводит его: {:?}",
             a.pending
         );
-        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(
+            matches!(a.dialog, Some(Dialog::Confirm)),
+            "план под курсором окна открывается окном, а не статусом"
+        );
+        a.on_key(KeyCode::Char('y'), KeyModifiers::NONE);
         assert!(
             matches!(a.pending, Some(Pending::Armed(_))),
-            "вторая `c` взводит"
+            "взводит только `y` внутри окна"
         );
+        assert!(a.dialog.is_none(), "окно закрыто ударом");
         a.set_pending(None);
         a.sel = 1;
         a.on_key(KeyCode::Char('s'), KeyModifiers::NONE);
@@ -2909,6 +3889,9 @@ mod tests {
                 "точка монтирования не бьётся и обязана объяснять почему: {}",
                 a.status
             );
+            // Длинный отказ раскрываем окном, а окно проглатывает следующий удар:
+            // читаем и закрываем, иначе дальнейшие проверки стреляют в пустоту.
+            a.on_key(KeyCode::Esc, KeyModifiers::NONE);
         }
         // Спуск: курсор обязан уехать в начало нового списка и остаться в нём.
         a.du_enter();
@@ -2960,6 +3943,593 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Правый клик — меню того ряда, что под курсором, и только из того, что
+    /// клавиша на этом ряду действительно умеет: меню не имеет права обещать ступень
+    /// чужого ряда и бить не по тому ряду, который подсветила бы клавиша. Мёртвый
+    /// пункт остаётся и объясняет причину. Само меню ничего не исполняет — ступень
+    /// останавливается там же, где останавливается клавиша: на окне подтверждения.
+    #[test]
+    fn test_right_click_menus_the_row_under_the_cursor() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        screen(&mut a, 90, 24);
+        let n = a.selectable();
+        assert!(n >= 2, "фикстура обязана давать список не из одного ряда");
+        let row = (n - 1).min(a.page_len().saturating_sub(1));
+        let (x, y) = row_pixel(&a, row, 90, 24);
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Right), x, y));
+        let Some(Dialog::Menu(menu)) = a.dialog.clone() else {
+            panic!(
+                "правый клик обязан открыть меню, а не исполнить: {:?}",
+                a.dialog
+            );
+        };
+        assert_eq!(a.sel, row, "клик сначала выбрал ряд");
+        assert!(
+            !menu.title.trim().is_empty() && menu.title != crate::t!("меню ряда"),
+            "меню обязано называть ряд, по которому собирается бить: {:?}",
+            menu.title
+        );
+        let keys: Vec<char> = menu.items.iter().map(|i| i.key).collect();
+        assert!(
+            keys.contains(&'c') && keys.contains(&'s') && keys.contains(&'p'),
+            "у процесса должны быть его ступени: {keys:?}"
+        );
+        // Чужая ступень не исчезает из меню молча: она остаётся мёртвым пунктом и
+        // говорит, почему. Живой её меню выдумать не имеет права.
+        let live: Vec<char> = menu
+            .items
+            .iter()
+            .filter(|i| !i.dead)
+            .map(|i| i.key)
+            .collect();
+        assert!(
+            !live.iter().any(|k| matches!(k, 'f' | 'h' | 'x')),
+            "cgroup-ступень не может быть живая над процессом: {live:?}"
+        );
+        for item in menu.items.iter().filter(|i| i.dead) {
+            let name = view::step_name(item.key).unwrap_or_default();
+            assert!(
+                item.what.chars().count() > name.chars().count() + 2,
+                "мёртвый пункт обязан объяснить причину, а не только назваться: {:?}",
+                item.what
+            );
+        }
+        assert!(
+            a.pending.is_none() && a.journal.entries.is_empty(),
+            "меню ничего не готовит и не исполняет"
+        );
+        let i = menu
+            .items
+            .iter()
+            .position(|it| !it.dead && it.key == 'c')
+            .expect("над процессом `c` обязана быть живым пунктом");
+        a.menu_fire(i);
+        assert!(
+            matches!(a.pending, Some(Pending::Staged(_))),
+            "пункт меню готовит тот же удар, что клавиша: {:?}",
+            a.pending
+        );
+        assert!(
+            matches!(a.dialog, Some(Dialog::Confirm)),
+            "и раскрывается тем же окном подтверждения"
+        );
+        assert!(
+            a.journal.entries.is_empty(),
+            "в dry-run даже пункт меню не имеет права исполнить"
+        );
+    }
+
+    /// Клик по окну не проходит сквозь него к ряду за окном: он выбирает пункт
+    /// меню. Иначе удар по окну менял бы подсветку невидимого списка и мог открыть
+    /// подробности ряда, которого человек не видит.
+    #[test]
+    fn test_a_click_inside_the_window_hits_the_window() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        screen(&mut a, 90, 24);
+        let (x, y) = row_pixel(&a, 1, 90, 24);
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Right), x, y));
+        let Some(Dialog::Menu(menu)) = a.dialog.clone() else {
+            panic!("правый клик обязан открыть меню: {:?}", a.dialog);
+        };
+        // Геометрия окна рождается отрисовкой: без неё не узнать, где пункт.
+        let shot: Vec<String> = screen(&mut a, 90, 24)
+            .split('\n')
+            .map(|s| s.trim_end().to_owned())
+            .collect();
+        let popup = a.geom.popup.expect("окно обязано оставить геометрию");
+        let live = menu
+            .items
+            .iter()
+            .position(|it| !it.dead && it.key == 'c')
+            .expect("над процессом `c` живая");
+        let item_y = popup.y + 2 + live as u16;
+        assert!(item_y < popup.y + popup.height, "пункт влезает в окно");
+        // Проверка «пункт на своей строке» — не вера в математику, а то, что
+        // действительно напечатано на предсказанной строке кадра.
+        let head: String = menu.items[live].what.chars().take(8).collect();
+        assert!(
+            shot[usize::from(item_y)].contains(&head),
+            "пункт обязан лежать на строке {}: {head:?} не найдено в {:?}",
+            item_y,
+            shot[usize::from(item_y)]
+        );
+        a.on_mouse(mclick(
+            MouseEventKind::Down(MouseButton::Left),
+            popup.x + 4,
+            item_y,
+        ));
+        assert!(
+            matches!(a.pending, Some(Pending::Staged(_))),
+            "клик по пункту готовит тот же удар, что его клавиша: {:?}",
+            a.pending
+        );
+        assert!(
+            matches!(a.dialog, Some(Dialog::Confirm)),
+            "и раскрывается то же окно подтверждения"
+        );
+        assert!(
+            a.journal.entries.is_empty(),
+            "в dry-run клик по пункту не исполняет"
+        );
+    }
+
+    /// Правая кнопка внутри окна не переоткрывает меню по месту клика: её дело было
+    /// меню открыть, а не выбирать в нём.
+    #[test]
+    fn test_the_right_button_inside_the_window_changes_nothing() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        screen(&mut a, 90, 24);
+        let (x, y) = row_pixel(&a, 1, 90, 24);
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Right), x, y));
+        screen(&mut a, 90, 24);
+        let popup = a.geom.popup.expect("окно");
+        let before = match &a.dialog {
+            Some(Dialog::Menu(m)) => m.title.clone(),
+            other => panic!("ожидалось меню, а тут {other:?}"),
+        };
+        // Строка имени ряда — не пункт; правая кнопка на ней не имеет права ничего
+        // ни выбирать, ни исполнять.
+        a.on_mouse(mclick(
+            MouseEventKind::Down(MouseButton::Right),
+            popup.x + 2,
+            popup.y + 1,
+        ));
+        let after = match &a.dialog {
+            Some(Dialog::Menu(m)) => m.title.clone(),
+            other => panic!("окно не имеет права закрываться от правой кнопки: {other:?}"),
+        };
+        assert_eq!(before, after, "правая кнопка внутри окна ничего не меняет");
+        assert_eq!(a.sel, 1, "и не двигает курсор за окном");
+    }
+
+    /// Мёртвый пункт обязан влезать в себя: имя ступени не печатается дважды, а
+    /// иначе причина съедает собственный хвост. И произносится он целиком по
+    /// клику — свёрнутая на строке причина читается как другой отказ.
+    #[test]
+    fn test_a_dead_item_names_the_step_once_and_speaks_in_full() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        screen(&mut a, 90, 24);
+        let (x, y) = row_pixel(&a, 1, 90, 24);
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Right), x, y));
+        let Some(Dialog::Menu(menu)) = a.dialog.clone() else {
+            panic!("правый клик обязан открыть меню: {:?}", a.dialog);
+        };
+        let dead: Vec<usize> = menu
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.dead)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            !dead.is_empty(),
+            "чужая ступень обязана остаться в меню мёртвой пунктом"
+        );
+        for &i in &dead {
+            let it = &menu.items[i];
+            let name = view::step_name(it.key).unwrap_or_default();
+            assert!(
+                it.what.matches(name).count() <= 1,
+                "имя ступени напечатано дважды — причине не осталось места: {:?}",
+                it.what
+            );
+            let reason = it.what.strip_prefix(&format!("{name}: ")).unwrap_or("");
+            assert!(
+                reason.chars().count() > name.chars().count(),
+                "мёртвый пункт обязан объяснить причину, а не только назваться: {:?}",
+                it.what
+            );
+        }
+        let i = dead[0];
+        let why = menu.items[i].what.clone();
+        a.menu_fire(i);
+        assert!(
+            a.pending.is_none() && a.journal.entries.is_empty(),
+            "мёртвый пункт не готовит и не исполняет удар"
+        );
+        assert_eq!(
+            a.status, why,
+            "отказ произнесён тем же текстом, что и строка"
+        );
+        if let Some(Dialog::Refusal(w)) = &a.dialog {
+            assert_eq!(w, &why, "окно показывает отказ целиком, без пересказа");
+        }
+    }
+
+    /// Колесо над окном выбирает пункт, а не листует список за окном: `›` обязан
+    /// показывать ровно тот пункт, который запустит `Enter`, — иначе метрика врёт.
+    #[test]
+    fn test_the_wheel_over_the_window_moves_the_menu_choice() {
+        // Меню открывается одинаково в двух экземплярах: сравнение «колесо + Enter»
+        // с прямым попаданием по пункту не требует клонировать состояние.
+        let opened = || {
+            let mut a = app();
+            a.set_plane(Plane::Processes);
+            screen(&mut a, 90, 24);
+            let (x, y) = row_pixel(&a, 1, 90, 24);
+            a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Right), x, y));
+            let Some(Dialog::Menu(m)) = a.dialog.clone() else {
+                panic!("правый клик обязан открыть меню: {:?}", a.dialog);
+            };
+            (a, m)
+        };
+        let (mut a, menu) = opened();
+        screen(&mut a, 90, 24);
+        let popup = a.geom.popup.expect("окно обязано оставить геометрию");
+        let row_before = a.sel;
+        a.on_mouse(mclick(MouseEventKind::ScrollDown, popup.x + 2, popup.y + 3));
+        let after = match &a.dialog {
+            Some(Dialog::Menu(m)) => m.clone(),
+            other => panic!("колесо над окном не имеет права закрыть меню: {other:?}"),
+        };
+        assert_eq!(
+            after.sel,
+            (menu.sel + 1) % after.items.len(),
+            "колесо над окном двигает выбор"
+        );
+        assert_eq!(a.sel, row_before, "и не трогает ряд за окном");
+        let sel = after.sel;
+        a.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        let (mut b, _) = opened();
+        b.menu_fire(sel);
+        assert_eq!(
+            format!("{:?}", b.pending),
+            format!("{:?}", a.pending),
+            "`›` показывает тот удар, который запустит Enter"
+        );
+        assert_eq!(b.status, a.status, "и тот же отказ, если пункт мёртв");
+    }
+
+    /// Окно меряется в колонках терминала, а не в символах: иероглифный пункт
+    /// вдвое шире собственной длины в символах, и узкое окно молча отрезало бы ему
+    /// хвост — то есть ровно причину отказа.
+    #[test]
+    fn test_the_window_is_measured_in_columns_not_in_characters() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        screen(&mut a, 150, 45);
+        let (x, y) = row_pixel(&a, 1, 150, 45);
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Right), x, y));
+        let need = {
+            let Some(Dialog::Menu(menu)) = a.dialog.as_mut() else {
+                panic!("правый клик обязан открыть меню: {:?}", a.dialog);
+            };
+            menu.items[0].what = "冻结 cgroup：本行不适用按键 f；？会显示按键表".to_owned();
+            view::cols(&menu.items[0].what)
+        };
+        assert!(
+            need > "冻结 cgroup：本行不适用按键 f；？会显示按键表"
+                .chars()
+                .count(),
+            "фикстура обязана быть шире в колонках, чем в символах"
+        );
+        let shot: Vec<String> = screen(&mut a, 150, 45)
+            .split('\n')
+            .map(str::to_owned)
+            .collect();
+        let popup = a.geom.popup.expect("окно обязано оставить геометрию");
+        assert!(
+            usize::from(popup.width) >= need + 2,
+            "окно обязано вмещать пункт в колонках: ширина {}, нужно {}",
+            popup.width,
+            need + 2
+        );
+        let line = &shot[usize::from(popup.y) + 2];
+        // Иероглиф занимает две клетки кадра, и тестовый экран рисует пустую
+        // вторую: сравнение — по содержимому без клеточных промежутков.
+        let packed: String = line.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            packed.contains("会显示按键表"),
+            "хвост иероглифного пункта обрезан рамкой: {line:?}"
+        );
+    }
+
+    /// Отказ меряется остатком нарисованного футера, а не половину полоски вкладок.
+    /// Статус — последняя часть нижней строки: после вкладок, ступеней, темы, языка
+    /// и счётчика до него на 150 колонках доживает 66 колонок, и прежняя мера
+    /// («влезет в половину строки» = 75) отправляла в футер 72-колоночный отказ,
+    /// который не появлялся тогда нигде. Не влезло — значит окно.
+    #[test]
+    fn test_a_refusal_the_footer_cannot_paint_opens_a_window() {
+        // Ровно та фраза, с которой это и случилось: английский отказ короче
+        // русского на пару колонок и потому проходил прежнюю меру.
+        let why = "freeze the cgroup: key f does not apply to this row; ? shows the key map";
+        let mut tight = app();
+        screen(&mut tight, 150, 40);
+        let mut wide = app();
+        screen(&mut wide, 400, 40);
+        let (narrow_room, wide_room) = (tight.geom.status_room, wide.geom.status_room);
+        assert!(
+            narrow_room < view::cols(why) && view::cols(why) <= 75,
+            "фикстура обязана не влезать в футер ({} колонок при {narrow_room} свободных), но проходить прежнюю меру в 75",
+            view::cols(why)
+        );
+        assert!(
+            wide_room > view::cols(why),
+            "на 400 колонках отказ обязан влезать в футер: {wide_room} свободных"
+        );
+        tight.refuse(why);
+        assert!(
+            matches!(tight.dialog, Some(Dialog::Refusal(_))),
+            "футеру осталось {narrow_room} колонок, отказу нужно {} — отказ обязан раскрываться окном, а не исчезать",
+            view::cols(why)
+        );
+        assert_eq!(tight.status, why, "окно не отменяет статус");
+        wide.refuse(why);
+        assert!(
+            wide.dialog.is_none(),
+            "когда футер рисует фразу целиком, окно не нужно: свободно {wide_room} колонок"
+        );
+    }
+
+    /// Нижняя строка считается в колонках: иероглиф шире символа вдвое, и счётчик
+    /// по символам оставлял статусу колонки, которых нарисовано не было, а клик по
+    /// вкладке `6` попадал в `5`.
+    #[test]
+    fn test_the_footer_accounting_is_in_columns_not_in_characters() {
+        let _lock = crate::i18n::lock_language();
+        assert!(
+            crate::i18n::set("zh"),
+            "китайский каталог обязан собираться"
+        );
+        let mut a = app();
+        // Метка ручного режима — самая первая в футере и переводится, то есть
+        // иероглифами. Без неё футер остался бы кириллицей, где символ и колонка
+        // совпадают, и тест не проверял бы ничего. Статус очищен: он идёт ПОСЛЕ
+        // отмеренного остатка и в сравнение краски с счётчиком не входит.
+        a.cadence = Cadence::Manual;
+        a.status.clear();
+        let shot = screen(&mut a, 400, 40);
+        let footer = shot
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .trim_end()
+            .to_owned();
+        let drawn = painted_cols(&mut a, 400, 40);
+        let counted = 400 - a.geom.status_room;
+        assert!(
+            footer.chars().any(|c| view::cols(&c.to_string()) == 2),
+            "фикстура обязана быть иероглифной, иначе тест ничего не проверяет: {footer:?}"
+        );
+        assert_eq!(
+            drawn, counted,
+            "футер нарисован на {drawn} колонок, а учтено {counted}: счётчик отстал от краски"
+        );
+        let base = "冻结 cgroup：本行不适用按键 f；？会显示按键表";
+        let room = a.geom.status_room;
+        let mut why = String::new();
+        while view::cols(&why) <= room {
+            why.push_str(base);
+        }
+        assert!(
+            why.chars().count() <= room,
+            "фикстура обязана проходить старую меру по символам ({}), а не новую по колонкам: остаток {room}",
+            why.chars().count()
+        );
+        a.refuse(&why);
+        assert!(
+            matches!(a.dialog, Some(Dialog::Refusal(_))),
+            "отказ в {} колонок при {room} свободных не влез: окно, а не тишина",
+            view::cols(&why)
+        );
+    }
+
+    /// Колесо листает, левый клик выбирает, цифра в подписи меняет плоскость — и ни
+    /// один удар мыши не имеет права исполнить разрушительное: мышь удобна ровно до
+    /// тех пор, пока не опасна. С `--no-mouse` мышь не ловится вовсе, и выделенный
+    /// текстом кусок остаётся выделенным.
+    #[test]
+    fn test_the_mouse_navigates_and_never_strikes() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        screen(&mut a, 90, 24);
+        let n = a.selectable();
+        assert!(n >= 2, "фикстура обязана давать список не из одного ряда");
+        a.sel = 0;
+        let row = (n - 1).min(a.page_len().saturating_sub(1)).max(1);
+        let (x, y) = row_pixel(&a, row, 90, 24);
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert_eq!(a.sel, row, "клик выбирает ряд под курсором");
+        assert!(
+            a.pending.is_none() && a.journal.entries.is_empty(),
+            "клик по ряду не бьёт по нему"
+        );
+        a.on_mouse(mclick(MouseEventKind::ScrollUp, x, y));
+        assert!(a.sel < row, "колесо вверх листает список");
+        let step = a.page_len();
+        assert!(step >= 1, "размер страницы задаёт отрисовка");
+        a.sel = 0;
+        a.on_key(KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(a.sel, step.min(n - 1), "PgDn — страница, а не четыре шага");
+        a.on_key(KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(a.sel, 0, "PgUp — страница назад");
+        // Перетаскивание — это выделение текста терминалом, а не навигация: курсор
+        // стоит вверху, пиксель — внизу списка, и ряд не должен сместиться.
+        a.sel = 0;
+        a.on_mouse(mclick(MouseEventKind::Drag(MouseButton::Left), x, y));
+        assert_eq!(a.sel, 0, "перетаскивание ничего не выбирает");
+        // Флаг `--no-mouse`: мышь осталась у терминала, и удар не двигает интерфейс.
+        a.mouse = false;
+        a.on_mouse(mclick(MouseEventKind::ScrollDown, x, y));
+        assert_eq!(a.sel, 0, "--no-mouse оставляет мышь терминалу");
+        a.mouse = true;
+        // Нижняя полоса рамки — «страница вперёд», верх вместе с липкой шапкой —
+        // «назад»: полосы не скрывают данных, в отличие от ряда списка.
+        let fy = a.geom.tabs.expect("футер обязан быть отрисован").y;
+        let edge = (0..24u16)
+            .find(|&y| matches!(a.hit(0, y), Some(view::Hit::Page(1))))
+            .expect("у полосы «вперёд» обязан найтись пиксель");
+        let was = a.sel;
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Left), 0, edge));
+        assert!(a.sel > was, "клик по нижней полосе листает страницу");
+        // Цифра в футере: координату не угадываем, ищем её тем же hit-test'ом,
+        // который построили настоящие прямоугольники кадра. И проверяем, что колонка
+        // цифры не глотает ряды: попадание живёт в строке футера, а не в колонке.
+        // Индекс попадания — позиция в `Plane::ALL`, а не напечатанная цифра: спутать
+        // их — тест, который проверяет сам себя.
+        let want = 2usize;
+        let digit = (0..90u16)
+            .find(|&x| matches!(a.hit(x, fy), Some(view::Hit::Plane(i)) if i == want))
+            .expect("по третьей плоскости обязан найтись пиксель попадания");
+        assert!(
+            !matches!(a.hit(digit, edge), Some(view::Hit::Plane(_))),
+            "колонка цифры не имеет права менять плоскость вне футера"
+        );
+        a.on_mouse(mclick(MouseEventKind::Down(MouseButton::Left), digit, fy));
+        assert_eq!(a.plane, Plane::ALL[want], "клик по цифре меняет плоскость");
+        assert!(a.journal.entries.is_empty(), "и ничего не исполняет");
+    }
+
+    /// Удар мыши для тестов: у колеса кнопки нет, поэтому `kind` несёт всё, а здесь
+    /// остаются только координаты кадра.
+    fn mclick(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// Пиксель, который hit-test относит к заданному ряду. Геометрию тест не
+    /// удваивает: координаты берутся из того же попадания, что его рисует настоящий
+    /// кадр, иначе проверка превратится в самоцитату.
+    fn row_pixel(a: &App, row: usize, w: u16, h: u16) -> (u16, u16) {
+        (0..w)
+            .flat_map(|x| (0..h).map(move |y| (x, y)))
+            .find(|&(x, y)| matches!(a.hit(x, y), Some(view::Hit::Row(r)) if r == row))
+            .expect("у ряда обязан быть кликабельный пиксель")
+    }
+
+    /// У каждого шага лестницы есть имя — иначе отказ не сможет назвать, что именно
+    /// человек нажал; и каждое окно обязано что-то печатать, попадать в подпись
+    /// кадра и закрываться ударом, иначе оно станет тюрьмой посреди экрана.
+    #[test]
+    fn test_every_step_has_a_name_and_no_dialog_outlives_its_key() {
+        for key in ['c', 's', 'm', 'p', 'f', 'h', 'x', 'e', 'v', 'o'] {
+            assert!(
+                view::step_name(key).is_some(),
+                "ступень `{key}` осталась без имени"
+            );
+        }
+        let plain = app().frame_sig(90, 30);
+        let source = app();
+        let menu = source.menu();
+        for dialog in [
+            Dialog::Confirm,
+            Dialog::Refusal("длинный отказ, который футер не вмещает".into()),
+            Dialog::Quit,
+            Dialog::Keys,
+            Dialog::Menu(menu),
+        ] {
+            let mut b = app();
+            b.dialog = Some(dialog);
+            assert!(
+                !b.dialog_lines().is_empty(),
+                "окно {:?} печатает пустоту",
+                b.dialog
+            );
+            assert!(
+                !b.dialog_title().is_empty(),
+                "окно {:?} осталось без заголовка",
+                b.dialog
+            );
+            assert_ne!(
+                b.frame_sig(90, 30),
+                plain,
+                "окно не изменило подпись кадра — значит кадр его не рисует"
+            );
+            b.on_dialog_key(KeyCode::Esc);
+            assert!(
+                b.dialog.is_none(),
+                "Esc обязан закрывать любое окно, осталось: {:?}",
+                b.dialog
+            );
+        }
+    }
+
+    /// Лестница назад: Esc из окна ведёт к снятому курсору, Esc из дерева tmpfs —
+    /// наверх, а наверху он не убивает программу, как раньше, и говорит об этом.
+    #[test]
+    fn test_esc_walks_the_ladder_back_and_never_quits() {
+        let mut a = window_app();
+        let back = a.snap.namespaces.domains.len().saturating_sub(1);
+        a.win.as_mut().unwrap().back = back;
+        a.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(a.win.is_none(), "первая ступень — закрыть окно");
+        assert_eq!(a.sel, back, "курсор вернулся, откуда входили");
+        a.set_plane(Plane::Cgroup);
+        a.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            a.status.contains("q"),
+            "наверху Esc обязан сказать, как выходить, а не выйти: {}",
+            a.status
+        );
+    }
+
+    /// `?` — карта клавиш: она обязана называть и цифры плоскостей, и буквы
+    /// лестницы, иначе справка бесполезна ровно в тот момент, когда её просят.
+    #[test]
+    fn test_the_help_window_lists_planes_and_the_ladder() {
+        let mut a = app();
+        a.set_plane(Plane::Processes);
+        let before = a.frame_sig(90, 30);
+        a.on_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(
+            matches!(a.dialog, Some(Dialog::Keys)),
+            "`?` открывает справку"
+        );
+        assert_ne!(a.frame_sig(90, 30), before, "справка — другой кадр");
+        let body: String = a
+            .dialog_lines()
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in ["PgUp", "Esc", "y ", "u ", "c ", "правая кнопка"] {
+            assert!(
+                body.contains(needle),
+                "справка не сказала про {needle:?}:\n{body}"
+            );
+        }
+        let hint = Plane::Processes.steps_hint();
+        assert!(
+            body.contains(hint),
+            "справка обязана перечислить ступени этой плоскости («{hint}»):\n{body}"
+        );
+        assert!(
+            !body.contains(Plane::Cgroup.steps_hint()),
+            "справка не обязана врать про ступени чужой плоскости:\n{body}"
+        );
+        a.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(a.dialog.is_none(), "справка читается и закрывается");
     }
 
     /// Подпись пути обязана соответствовать удару: «удаляем по пути» имеет право

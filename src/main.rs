@@ -32,6 +32,11 @@ struct Cli {
     /// Исполнить по-настоящему. Без этого флага — dry-run: показать и выйти.
     #[arg(long)]
     apply: bool,
+    /// Не перехватывать мышь: колесо, клики и выделение текстом останутся у
+    /// терминала. По умолчанию мышь ловится: листать список в четыреста cgroup
+    /// стрелками — наказание.
+    #[arg(long)]
+    no_mouse: bool,
     /// Дописать журнал действий в JSONL
     #[arg(long, value_name = "ФАЙЛ")]
     journal: Option<PathBuf>,
@@ -208,7 +213,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    linux_ram_tool::tui::run(Theme::of(cli.theme), cadence)?;
+    linux_ram_tool::tui::run(Theme::of(cli.theme), cadence, !cli.no_mouse)?;
     Ok(())
 }
 
