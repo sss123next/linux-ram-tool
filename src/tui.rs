@@ -54,6 +54,18 @@ impl Plane {
         Plane::Caps,
     ];
 
+    /// Подсказка по подготовительным клавишам этой плоскости. `c` (подтвердить)
+    /// одна на все ступени, поэтому её здесь нет. Пусто там, где ступеней нет:
+    /// показать «действия доступны», когда их нет, — то же враньё, что и `0` вместо
+    /// «недоступно».
+    pub fn steps_hint(self) -> &'static str {
+        match self {
+            Plane::Processes => "s стоп · o остудить · p выгрузить",
+            Plane::Cgroup => "f заморозить · h потолок · x сжать",
+            Plane::Balance | Plane::Ns | Plane::Shmem | Plane::Caps => "",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Plane::Balance => "баланс",
@@ -370,11 +382,23 @@ impl App {
             }
             // Мягкие ступени лестницы: клавиша только готовит действие, подтверждение
             // по-прежнему `c`. `s` — стоп/продолжить, `f` — заморозка cgroup,
-            // `h` — потолок memory.high, `x` — memory.reclaim.
-            KeyCode::Char('s') | KeyCode::Char('f') | KeyCode::Char('h') | KeyCode::Char('x') => {
+            // `h` — потолок memory.high, `x` — memory.reclaim, `o`/`p` — остудить и
+            // выгрузить страницы процесса (мёртвая ступень откажет на валидации).
+            KeyCode::Char('s')
+            | KeyCode::Char('f')
+            | KeyCode::Char('h')
+            | KeyCode::Char('x')
+            | KeyCode::Char('o')
+            | KeyCode::Char('p') => {
                 let staged = match (code, self.plane) {
                     (KeyCode::Char('s'), Plane::Processes) => {
                         control::stop_toggle(&self.snap, self.sel)
+                    }
+                    (KeyCode::Char('o'), Plane::Processes) => {
+                        control::chill_target(&self.snap, self.sel)
+                    }
+                    (KeyCode::Char('p'), Plane::Processes) => {
+                        control::pageout_target(&self.snap, self.sel)
                     }
                     (KeyCode::Char('f'), Plane::Cgroup) => {
                         control::freeze_toggle(&self.snap, self.sel)
@@ -678,6 +702,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         };
         spans.push(Span::styled(format!(" {} {} ", i + 1, p.title()), style));
         spans.push(Span::styled(" ", muted));
+    }
+    let steps = app.plane.steps_hint();
+    if !steps.is_empty() {
+        spans.push(Span::styled(format!("· {steps} · "), muted));
     }
     spans.push(Span::styled("· i подробности · c ", muted));
     spans.push(Span::styled(
@@ -1017,6 +1045,66 @@ mod tests {
             e.detail, "ok",
             "dry-run не имеет права отрапортовать исполнение"
         );
+    }
+
+    /// `o`/`p` — мягкие ступени над процессом. До этих клавиш `MADV_PAGEOUT` был
+    /// достижим только из тестов: ступень в лестнице числилась, а входа в неё не было.
+    #[test]
+    fn test_soft_page_steps_stage_the_selected_process() {
+        for (key, want) in [('o', "MADV_COLD"), ('p', "MADV_PAGEOUT")] {
+            let mut a = app();
+            a.set_plane(Plane::Processes);
+            a.on_key(KeyCode::Char(key), KeyModifiers::NONE);
+            let Some(Pending::Staged(act)) = &a.pending else {
+                panic!(
+                    "`{key}` обязана готовить действие, а не исполнять: {:?}",
+                    a.pending
+                );
+            };
+            assert!(
+                act.describe().starts_with(want),
+                "{key} → {}",
+                act.describe()
+            );
+            assert_eq!(a.status_tone, Tone::Warn, "подготовка в dry-run не красная");
+            assert!(
+                a.status.contains("повтори"),
+                "нужно подтверждение: {}",
+                a.status
+            );
+        }
+    }
+
+    /// Ступень над процессом нельзя вызвать над cgroup: вместо выдуманного действия —
+    /// честное «здесь такой ступени нет».
+    #[test]
+    fn test_page_steps_refuse_a_plane_without_a_process() {
+        for key in ['o', 'p'] {
+            let mut a = app();
+            a.set_plane(Plane::Cgroup);
+            a.on_key(KeyCode::Char(key), KeyModifiers::NONE);
+            assert!(a.pending.is_none(), "`{key}` не придумывает цель на cgroup");
+            assert!(
+                a.status.contains("нет"),
+                "отказ обязан быть объяснён: {}",
+                a.status
+            );
+        }
+    }
+
+    /// Подсказка на панели обязана называть только те ступени, что действительно
+    /// привязаны к клавишам; на плоскостях без них — молчать.
+    #[test]
+    fn test_step_hint_names_only_the_steps_that_exist() {
+        let procs = Plane::Processes.steps_hint();
+        assert!(
+            procs.contains("остудить") && procs.contains("выгрузить"),
+            "{procs}"
+        );
+        assert!(Plane::Cgroup.steps_hint().contains("сжать"));
+        for p in [Plane::Balance, Plane::Ns, Plane::Shmem, Plane::Caps] {
+            assert!(p.steps_hint().is_empty(), "у {p:?} ступеней нет");
+        }
     }
 
     #[test]

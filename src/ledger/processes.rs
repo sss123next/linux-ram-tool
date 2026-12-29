@@ -18,6 +18,11 @@ pub struct ProcMem {
     /// Реальный (effective) uid — чтобы отличить rootless-песочницу от системного
     /// контейнера: у bwrap без `--disable-userns` все процессы принадлежат nobody.
     pub uid: u32,
+    /// Поле 22 `/proc/PID/stat`: такты с момента загрузки. Пара `(pid, starttime)` —
+    /// единственная доступная rootless идентичность задачи: pid ядро переиспользует,
+    /// а вот момент старта у нового процесса будет другой. `None` — не прочитано,
+    /// и выводить из этого «процесс подменили» нельзя.
+    pub starttime_ticks: Option<u64>,
     /// Чей cgroup — единственная нить, связывающая процесс с плоскостью namespaces.
     pub cgroup: String,
     /// `/dev/shm/*`, memfd и SysV, замапленные этим процессом: память переживает его.
@@ -94,6 +99,7 @@ pub fn read_one(pid: u32) -> ProcMem {
             })
         })
         .unwrap_or(0);
+    m.starttime_ticks = starttime(pid);
     // maps дешёвый (одна строка на маппинг) в отличие от smaps: держатели shmem видны всегда.
     if let Ok(t) = std::fs::read_to_string(base.join("maps")) {
         for (path, deleted, _) in tmpfs::shm_holders(&t, pid) {
@@ -105,6 +111,24 @@ pub fn read_one(pid: u32) -> ProcMem {
         }
     }
     m
+}
+
+/// Поле 22 `/proc/PID/stat` — такты с загрузки до начала исполнения задачи.
+pub fn starttime(pid: u32) -> Option<u64> {
+    starttime_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Имя процесса вправе содержать скобки и пробелы, поэтому поля отсчитываются от
+/// последней `)`: закрывающая скобка `comm` — последняя в строке по формату самого
+/// поля, а не по последнему вхождению в имени.
+fn starttime_of(stat: &str) -> Option<u64> {
+    // После `comm` первым идёт state (поле 3), значит starttime (поле 22) — 20-й токен.
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 pub fn all_pids() -> Vec<u32> {
@@ -165,5 +189,41 @@ mod tests {
         let me = read_one(std::process::id());
         assert_eq!(me.uid, unsafe { libc::geteuid() }, "{me:?}");
         assert!(!me.name.is_empty(), "comm обязан читаться у себя");
+        assert!(
+            me.starttime_ticks.is_some(),
+            "свой момент старта обязан быть"
+        );
+    }
+
+    /// Имя со скобкой и пробелом сдвинуло бы поля, если бы мы считали их от начала
+    /// строки, а не от последней `)`.
+    #[test]
+    fn test_starttime_survives_a_nasty_comm() {
+        let stat = "42 (weird) name) S 1 42 42 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
+        assert_eq!(starttime_of(stat), Some(98765));
+    }
+
+    /// Поле 22 — это момент старта, а не первое похожее число: два ребёнка,
+    /// разделённые 60 мс, обязаны дать строго разные такты.
+    #[test]
+    fn test_starttime_advances_with_the_boot_clock() {
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("3")
+                .spawn()
+                .expect("sleep")
+        };
+        let a = spawn();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let b = spawn();
+        let ta = starttime(a.id()).expect("stat первого ребёнка");
+        let tb = starttime(b.id()).expect("stat второго ребёнка");
+        assert!(tb > ta, "60 мс — не один такт: {ta} < {tb}");
+        let mine = starttime(std::process::id()).expect("свой stat");
+        assert!(mine < ta, "мы старше собственных детей: {mine} < {ta}");
+        for mut c in [a, b] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }

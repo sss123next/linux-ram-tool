@@ -762,6 +762,26 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
     );
     g.push(
         vec![
+            "pidfd_send_signal".into(),
+            yes(a.pidfd_signal),
+            "удар по задаче, а не по номеру pid".into(),
+        ],
+        verdict(a.pidfd_signal),
+    );
+    g.push(
+        vec![
+            "process_madvise (чужой mm)".into(),
+            yes(a.madvise_remote),
+            if a.madvise_remote {
+                "мягкие ступени o/p открыты".into()
+            } else {
+                "нужен CAP_SYS_NICE в init user namespace".into()
+            },
+        ],
+        verdict(a.madvise_remote),
+    );
+    g.push(
+        vec![
             "/proc/sysvipc/shm".into(),
             yes(a.sysvipc_readable),
             String::new(),
@@ -1279,6 +1299,7 @@ pub(crate) mod fixture {
             uss_kb: 0,
             rss_kb: 0,
             swap_kb: 0,
+            starttime_ticks: Some(u64::from(i) * 1000 + 7),
             // pid 3 запущен от nobody — как bwrap c --disable-userns.
             uid: if i == 3 { 65534 } else { 1000 },
             cgroup: "/user.slice/container".into(),
@@ -1814,6 +1835,25 @@ mod tests {
             .unwrap();
         assert_eq!(row.get(1), "нет");
         assert!(row.get(2).contains("read-only"));
+    }
+
+    /// Мягкие ступени могут быть закрыты и под «root» — матрица обязана назвать
+    /// настоящую причину (namespace, в котором не считается способность).
+    #[test]
+    fn test_cap_grid_explains_a_locked_soft_step() {
+        let mut s = fx();
+        s.availability.madvise_remote = false;
+        let row = cap_grid(&s)
+            .rows
+            .into_iter()
+            .find(|r| r.get(0).starts_with("process_madvise"))
+            .unwrap();
+        assert_eq!(row.get(1), "нет");
+        assert!(
+            row.get(2).contains("init user namespace"),
+            "причина обязана быть настоящей: {}",
+            row.get(2)
+        );
     }
 
     #[test]

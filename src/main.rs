@@ -6,7 +6,7 @@ use linux_ram_tool::control::{Action, Engine, Journal};
 use linux_ram_tool::theme::{Theme, ThemeName};
 
 /// Формат `--act`: `вид:цель[:число]`.
-const ACT_HELP: &str = "kill|term|stop|cont|pageout:<pid> | reap:<pid> | shm:<shmid> | \
+const ACT_HELP: &str = "kill|term|stop|cont|chill|pageout:<pid> | reap:<pid> | shm:<shmid> | \
                         cgroup|freeze|thaw:<путь> | high:<путь>:<МиБ|max> | reclaim:<путь>:<МиБ>";
 
 #[derive(Parser)]
@@ -48,6 +48,7 @@ fn parse_action(s: &str) -> Result<Action> {
         "term" => Action::Terminate { pid: pid()? },
         "stop" => Action::Stop { pid: pid()? },
         "cont" => Action::Resume { pid: pid()? },
+        "chill" => Action::Chill { pid: pid()? },
         "pageout" => Action::Pageout { pid: pid()? },
         "reap" => Action::ReapGhosts { pid: pid()? },
         "shm" => Action::RemoveShm {

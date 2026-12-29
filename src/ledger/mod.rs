@@ -83,6 +83,10 @@ pub struct Availability {
     pub slabinfo_readable: bool,
     pub vmallocinfo_readable: bool,
     pub euid_root: bool,
+    /// `pidfd_open` + `pidfd_send_signal`: удар по задаче, а не по её номеру.
+    pub pidfd_signal: bool,
+    /// `process_madvise` на **чужом** адресном пространстве — мягкой ступени лестницы.
+    pub madvise_remote: bool,
 }
 
 impl Availability {
@@ -98,6 +102,11 @@ impl Availability {
             slabinfo_readable: true,
             vmallocinfo_readable: true,
             euid_root,
+            pidfd_signal: true,
+            // В фикстуре мягкие madvise-ступени идут вместе с root: отдельное
+            // состояние «root в своём userns, способности там не считаются»
+            // выражается точечно (`..probe(true, true)` с `madvise_remote: false`).
+            madvise_remote: euid_root,
         }
     }
 }
@@ -153,7 +162,81 @@ pub fn probe_availability(mounts: &str) -> Availability {
         slabinfo_readable: readable("/proc/slabinfo"),
         vmallocinfo_readable: readable("/proc/vmallocinfo"),
         euid_root: unsafe { libc::geteuid() } == 0,
+        pidfd_signal: pidfd_signal_works(),
+        madvise_remote: madvise_remote_allowed(),
     }
+}
+
+/// Бит `CAP_SYS_NICE` в маске `CapEff` (`include/uapi/linux/capability.h:296`).
+const CAP_SYS_NICE: u32 = 23;
+
+/// `CapEff` из `/proc/self/status` — способности, которыми мы реально обладаем
+/// (наследуются exec, в отличие от `CapBnd`).
+fn effective_caps() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+}
+
+/// Тот ли user namespace, в котором считаются наши способности. У init namespace
+/// отображён весь диапазон id; у вложенного — только выделенный кусок (`0 1000 1`).
+pub fn in_init_userns() -> bool {
+    init_userns_of(&std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default())
+}
+
+fn init_userns_of(map: &str) -> bool {
+    let mut lines = map.lines().filter(|l| !l.trim().is_empty());
+    let (Some(first), None) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    let f: Vec<&str> = first.split_whitespace().collect();
+    f == ["0", "0", "4294967295"]
+}
+
+/// Разрешит ли ядро `process_madvise` на **чужом** `mm`.
+///
+/// `euid` здесь не при чём. В `mm/madvise.c` (`SYSCALL_DEFINE5(process_madvise)`)
+/// для `mm != current->mm` стоят две проверки: `mm_access(task,
+/// PTRACE_MODE_READ_FSCREDS)` и `capable(CAP_SYS_NICE)`, а `capable()` — это
+/// `ns_capable(&init_user_ns, cap)` (`kernel/capability.c`), то есть способность
+/// должна считаться в **init** user namespace. Внутри своего userns мы «root» со
+/// всеми 37 способностями и всё равно получим EPERM. Право на конкретную чужую
+/// задачу (первая проверка) мы заранее не знаем — его доотчитает исполнитель.
+///
+/// Проверено живьём в этой песочнице (`research/kernel/root-vs-sandbox.md` §6):
+/// `MADV_COLD` и `MADV_PAGEOUT` на ребёнке — `EPERM`, на собственном `mm` через
+/// pidfd — успех. Ступень реальна, но только под настоящим root.
+pub fn madvise_remote_allowed() -> bool {
+    let has_nice = effective_caps().is_some_and(|c| c & (1u64 << CAP_SYS_NICE) != 0);
+    has_nice && in_init_userns()
+}
+
+/// Работает ли путь `pidfd_open` + `pidfd_send_signal`. Проба — нулевой сигнал
+/// самому себе: ядро трактует сигнал 0 как «проверить права и существование»,
+/// ничего не доставляя (`kernel/signal.c`, `do_send_specific`).
+pub fn pidfd_signal_works() -> bool {
+    let pidfd = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_open,
+            std::process::id() as libc::c_int,
+            0u32,
+        )
+    };
+    if pidfd < 0 {
+        return false;
+    }
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd as libc::c_int,
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    unsafe { libc::close(pidfd as libc::c_int) };
+    rc == 0
 }
 
 pub fn measure(mi: &meminfo::MemInfo) -> Balance {
@@ -266,6 +349,29 @@ pub fn snapshot() -> anyhow::Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Различать init userns и свой — смысл всей схемы прав: `euid` в обоих
+    /// случаях ноль. Проверяется на картах, а не на окружении, чтобы тест был
+    /// одинаково значим под настоящим root и в песочнице.
+    #[test]
+    fn test_only_the_full_id_map_is_init_userns() {
+        assert!(init_userns_of("0 0 4294967295\n"));
+        assert!(!init_userns_of("0 1000 1\n"), "наша песочница");
+        assert!(!init_userns_of("0 0 1\n"));
+        assert!(
+            !init_userns_of("0 0 1000\n1000 1000 1\n"),
+            "кусочная карта из нескольких строк — не init userns"
+        );
+        assert!(!init_userns_of(""));
+    }
+
+    #[test]
+    fn test_cap_sys_nice_bit_matches_the_kernel_header() {
+        // include/uapi/linux/capability.h:296 — `#define CAP_SYS_NICE 23`.
+        // Живое совпадение всей цепочки с ядром проверяет
+        // `control::tests::test_the_madvise_probe_agrees_with_the_kernel`.
+        assert_eq!(CAP_SYS_NICE, 23);
+    }
 
     #[test]
     fn test_measure_satisfies_identity_exactly() {

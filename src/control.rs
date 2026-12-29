@@ -11,9 +11,15 @@
 //!    SIGTERM — до SIGKILL; `cgroup.kill` — единственный способ достать процессы,
 //!    невидимые в нашем pid namespace. Обратимые шаги помнят пару (`revert`), и
 //!    необратимость убийства не маскируется текстом «можно отменить».
+//! 4. **Удар идёт по задаче, а не по номеру.** PID ядро переиспользует, поэтому
+//!    перед действием pid сверяется с моментом старта из снимка (`starttime_ticks`),
+//!    а сигнал отправляется через `pidfd_open` + `pidfd_send_signal`. Без этого
+//!    dry-run и два подтверждения бессмысленны: под номер успевает встать чужой
+//!    процесс, и «подтверждено» относится уже к нему.
 //!
 //! Порядок ступеней — см. docs/PLAN.md §5.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -23,17 +29,22 @@ use crate::tui::Plane;
 use crate::view;
 
 /// Ступени лестницы: чем меньше номер, тем легче откатить.
-pub const LADDER: [&str; 9] = [
+pub const LADDER: [&str; 10] = [
     "наблюдать",
     "остановить (SIGSTOP)",
     "ограничить memory.high",
     "заморозить (cgroup.freeze)",
     "сжать (memory.reclaim)",
     "освободить shmem",
+    "остудить (madv_cold)",
     "выгрузить (madv_pageout)",
     "завершить (SIGTERM)",
     "убить (SIGKILL)",
 ];
+
+/// Почему мягкие madvise-ступени могут быть закрыты даже «для root» — см.
+/// `ledger::madvise_remote_allowed`.
+const MADVISE_DENIED: &str = "process_madvise на чужом mm требует CAP_SYS_NICE в init user namespace (в своём userns способность не считается)";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Action {
@@ -69,6 +80,11 @@ pub enum Action {
         path: String,
         kb: u64,
     },
+    /// `MADV_COLD`: страницы уезжают в хвост LRU, обратный I/O не запускается —
+    /// вернутся под давлением, если их никто не вытеснил.
+    Chill {
+        pid: u32,
+    },
     Pageout {
         pid: u32,
     },
@@ -96,9 +112,10 @@ impl Action {
             Action::ReapGhosts { .. }
             | Action::RemoveTmpfsFile { .. }
             | Action::RemoveShm { .. } => LADDER[5],
-            Action::Pageout { .. } => LADDER[6],
-            Action::Terminate { .. } => LADDER[7],
-            Action::Kill { .. } | Action::KillCgroup { .. } => LADDER[8],
+            Action::Pageout { .. } => LADDER[7],
+            Action::Chill { .. } => LADDER[6],
+            Action::Terminate { .. } => LADDER[8],
+            Action::Kill { .. } | Action::KillCgroup { .. } => LADDER[9],
         }
     }
 
@@ -118,6 +135,7 @@ impl Action {
             Action::Reclaim { path, kb } => {
                 format!("memory.reclaim {path} = {}", view::hum_u(*kb))
             }
+            Action::Chill { pid } => format!("MADV_COLD {pid}"),
             Action::Pageout { pid } => format!("MADV_PAGEOUT {pid}"),
             Action::ReapGhosts { pid } => format!("призраки pid {pid}"),
             Action::RemoveTmpfsFile { through_pid, path } => {
@@ -139,6 +157,9 @@ impl Action {
                 "сразу не сбрасывает: прирост уходит в reclaim, OOM не вызывает"
             }
             Action::Reclaim { .. } => "возвращает до указанного объёма, платит CPU",
+            Action::Chill { .. } => {
+                "RAM сразу не освобождает: страницы уходят в хвост LRU, под давлением"
+            }
             Action::Pageout { .. } => "выгружает приватные страницы в swap, mlocked не трогает",
             Action::ReapGhosts { .. } => "вернёт ровно размер удалённых файлов",
             Action::RemoveTmpfsFile { .. } => "вернёт размер файла, когда держатели закроют fd",
@@ -199,11 +220,11 @@ impl Action {
                     Err("чужой процесс без root даст EPERM".into())
                 }
             }
-            Action::Pageout { .. } => {
-                if av.euid_root {
+            Action::Chill { .. } | Action::Pageout { .. } => {
+                if av.madvise_remote {
                     Ok(())
                 } else {
-                    Err("process_madvise требует права на чужое адресное пространство".into())
+                    Err(MADVISE_DENIED.into())
                 }
             }
             Action::RemoveTmpfsFile { .. } | Action::RemoveShm { .. } => {
@@ -302,14 +323,39 @@ pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize) -> Option<Action> {
     }
 }
 
+/// pid строки списка процессов (строки-служебники его не имеют).
+fn pid_at(snap: &Snapshot, sel: usize) -> Option<u32> {
+    view::ranked_processes(snap)
+        .into_iter()
+        .nth(sel)
+        .map(|p| p.pid)
+}
+
 /// `s` — мягкая ступень над процессом: уже остановленный процесс нельзя «остановить»
 /// повторно, для него единственное осмысленное действие — `SIGCONT`.
 pub fn stop_toggle(snap: &Snapshot, sel: usize) -> Option<Action> {
-    let pid = view::ranked_processes(snap).into_iter().nth(sel)?.pid;
+    let pid = pid_at(snap, sel)?;
     Some(if is_stopped(pid) {
         Action::Resume { pid }
     } else {
         Action::Stop { pid }
+    })
+}
+
+/// `o` — остудить (`MADV_COLD`): единственная ступень, которая вообще что-то делает
+/// со страницами, не трогая процесс. Доступна там, где ядро даёт `process_madvise`
+/// на чужом `mm` — см. `MADVISE_DENIED`.
+pub fn chill_target(snap: &Snapshot, sel: usize) -> Option<Action> {
+    Some(Action::Chill {
+        pid: pid_at(snap, sel)?,
+    })
+}
+
+/// `p` — выгрузить приватные страницы (`MADV_PAGEOUT`); требует свопа, иначе ядро
+/// просто некуда их деть.
+pub fn pageout_target(snap: &Snapshot, sel: usize) -> Option<Action> {
+    Some(Action::Pageout {
+        pid: pid_at(snap, sel)?,
     })
 }
 
@@ -559,6 +605,9 @@ pub struct Engine {
     pub roots: Vec<String>,
     /// `used_kb` до действия — эффект измеряем, а не предполагаем.
     pub used_before_kb: u64,
+    /// Момент старта каждого процесса из снимка. Нужен, чтобы понять: номер, по
+    /// которому мы целимся, всё ещё принадлежит той же задаче.
+    identity: HashMap<u32, u64>,
     /// Стек обратимых шагов этого запуска. Живёт только в памяти процесса: заявлять
     /// откат, переживающий выход из программы, было бы враньем.
     reverts: Vec<(String, Action)>,
@@ -571,7 +620,29 @@ impl Engine {
             guard: Guard::current(),
             roots: tmpfs_roots(snap),
             used_before_kb: snap.balance.used_kb,
+            identity: snap
+                .owners
+                .processes
+                .iter()
+                .filter_map(|p| p.starttime_ticks.map(|st| (p.pid, st)))
+                .collect(),
             reverts: Vec::new(),
+        }
+    }
+
+    /// Не уехал ли номер под другую задачу с момента снимка. Отказываем только по
+    /// доказанной подмене: несовпадение моментально убивает смысл «подтверждено»,
+    /// а отсутствие данных (`stat` не прочитан) — не доказательство подмены.
+    fn check_identity(&self, pid: u32) -> Result<(), Denied> {
+        let Some(recorded) = self.identity.get(&pid).copied() else {
+            return Ok(());
+        };
+        match crate::ledger::processes::starttime(pid) {
+            Some(now) if now == recorded => Ok(()),
+            Some(now) => Err(Denied(format!(
+                "pid {pid} переиспользован: цель стартовала в такт {recorded}, сейчас там такт {now}"
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -598,9 +669,14 @@ impl Engine {
             | Action::Terminate { pid }
             | Action::Stop { pid }
             | Action::Resume { pid }
-            | Action::Pageout { pid } => self.guard.check(*pid),
+            | Action::Chill { pid }
+            | Action::Pageout { pid } => {
+                self.guard.check(*pid)?;
+                self.check_identity(*pid)
+            }
             Action::RemoveTmpfsFile { through_pid, path } => {
                 self.guard.check(*through_pid)?;
+                self.check_identity(*through_pid)?;
                 check_tmpfs_target(path, &self.roots).map(|_| ())
             }
             Action::RemoveShm { .. } => Ok(()),
@@ -668,7 +744,8 @@ impl Engine {
                 &cgroup_file(path, "memory.reclaim"),
                 &kb.saturating_mul(1024).to_string(),
             ),
-            Action::Pageout { pid } => pageout(*pid),
+            Action::Chill { pid } => madvise_pid(*pid, libc::MADV_COLD, "MADV_COLD"),
+            Action::Pageout { pid } => madvise_pid(*pid, libc::MADV_PAGEOUT, "MADV_PAGEOUT"),
             Action::ReapGhosts { pid } => reap_ghosts(*pid),
             Action::RemoveTmpfsFile { through_pid, path } => {
                 match std::fs::remove_file(format!("/proc/{through_pid}/root{path}")) {
@@ -680,7 +757,9 @@ impl Engine {
         };
         // Откат стопа не зависит от прежнего состояния, поэтому здесь; `freeze` и
         // `memory.high` уточняют его в своей ветке — там надо помнить прежнее значение.
-        if o.detail == "ok" {
+        // `ok` здесь — начало токена: канал («ok (pidfd)», «ok (kill: …)») пишется
+        // рядом, и на факт доставки сигнала он не влияет.
+        if o.detail.starts_with("ok") {
             if let Action::Stop { pid } = a {
                 self.reverts
                     .push((a.describe(), Action::Resume { pid: *pid }));
@@ -726,8 +805,58 @@ fn write_file(path: &str, value: &str) -> String {
     }
 }
 
+/// Удар по задаче, а не по номеру: `pidfd_open` закрепляет цель за `struct pid`, и
+/// между «посмотрели», «подтвердили» и «ударили» номер не успевает перейти другой
+/// задаче. Право проверяет тот же `check_kill_permission`, что и `kill(2)`, поэтому
+/// отказ приходит тот же самый — выигрываем только в идентичности цели.
 fn signal(pid: u32, sig: i32) -> String {
-    errno_str(unsafe { libc::kill(pid as libc::pid_t, sig) })
+    match signal_via_pidfd(pid, sig) {
+        Ok(()) => "ok (pidfd)".into(),
+        Err(e) if pidfd_falls_back(&e) => {
+            let via_kill = errno_str(unsafe { libc::kill(pid as libc::pid_t, sig) });
+            if via_kill == "ok" {
+                format!(
+                    "ok (kill: pidfd закрыт — {})",
+                    strerror(e.raw_os_error().unwrap_or(0))
+                )
+            } else {
+                via_kill
+            }
+        }
+        Err(e) => errno_of(&e),
+    }
+}
+
+fn signal_via_pidfd(pid: u32, sig: i32) -> std::io::Result<()> {
+    let fd = pidfd_of(pid)?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd as libc::c_int,
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    let r = if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    };
+    unsafe { libc::close(fd) };
+    r
+}
+
+/// Когда старый путь через `kill` ещё имеет смысл: самого syscall нет (`ENOSYS` —
+/// ядро старше 5.1) или его вырезал seccomp-фильтр песочницы (`EPERM`/`EACCES`:
+/// у `pidfd_open` проверки прав нет вообще, значит отказывает фильтр). `ESRCH` и
+/// `EINVAL` — про цель, а не про механизм: запасной путь не найдёт процесс, которого
+/// нет, и не придумает ему существование.
+fn pidfd_falls_back(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EACCES)
+    )
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
@@ -762,17 +891,56 @@ fn memory_high_token(kb: Option<u64>) -> String {
     }
 }
 
+/// Приватная анонимная область: адрес, длина и имя из `maps` — чтобы отказ ядра
+/// было на что указать, а не «errno 14» в пустоту.
+struct AnonRange {
+    start: usize,
+    len: usize,
+    name: String,
+}
+
 /// Приватные анонимные маппинги — единственные, чью выгрузку корректно просить у
-/// чужого адреса: файловые страницы принадлежат не процессу, а кэшу.
-fn private_anon_ranges(pid: u32) -> Vec<(usize, usize)> {
+/// чужого адреса: файловые страницы принадлежат не процессу, а кэшу. Анонимность
+/// определяется по паре `00:00` + inode 0, а не по отсутствию имени: `[heap]`,
+/// `[stack]` и `[anon:scudo:…]` — настоящая память процесса, просто подписанная,
+/// и молча пропускать их означало бы «выгрузили» половину адреса.
+///
+/// Границы VMA не склеиваем: ядро идёт по VMA, и диапазон, перешагнувший границу
+/// (стек плюс сразу примыкающий к нему vdso), роняет весь вызов — вместе со
+/// здоровой кучей. Дальность пакета обеспечивает `IOV_CHUNK`, а не склейка.
+fn private_anon_ranges(pid: u32) -> Vec<AnonRange> {
     let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
         return Vec::new();
     };
+    anon_ranges_of(&maps)
+}
+
+/// Псевдообласти, которые ядро пришило к адресному пространству само: это не RAM
+/// процесса. У `vsyscall` адрес вообще фиксированный (`0xffffffffff600000`) и лежит
+/// выше пользовательского предела, а `import_iovec` проверяет адреса пакета разом
+/// (`access_ok`) — одна такая строка отбивает **весь** вызов в EFAULT, маскируя
+/// настоящий отказ остальных областей.
+fn kernel_mapping(name: &str) -> bool {
+    matches!(
+        name,
+        "[vsyscall]" | "[vdso]" | "[vvar]" | "[vvar_vclock]" | "[uprobes]" | "[security-inventory]"
+    )
+}
+
+fn anon_ranges_of(maps: &str) -> Vec<AnonRange> {
     let mut out = Vec::new();
     for line in maps.lines() {
+        // addr perms offset dev inode [name]
         let f: Vec<&str> = line.split_whitespace().collect();
-        // Анонимный маппинг — единственный в `/proc/PID/maps` без имени в конце.
-        if f.len() != 5 || f[1].chars().nth(3) != Some('p') {
+        if f.len() < 5 || f[3] != "00:00" || f[4] != "0" {
+            continue;
+        }
+        // приватный (`p`) — общий анонимный маппинг принадлежит не только этому процессу
+        if f[1].chars().nth(3) != Some('p') {
+            continue;
+        }
+        let name = f.get(5).copied().unwrap_or("?");
+        if kernel_mapping(name) {
             continue;
         }
         let Some((s, e)) = f[0].split_once('-') else {
@@ -780,51 +948,243 @@ fn private_anon_ranges(pid: u32) -> Vec<(usize, usize)> {
         };
         if let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16)) {
             if end > start {
-                out.push((start, end - start));
+                out.push(AnonRange {
+                    start,
+                    len: end - start,
+                    name: name.to_string(),
+                });
             }
         }
     }
     out
 }
 
-/// `pidfd_open` + `process_madvise(MADV_PAGEOUT)`: единственный способ выгнать
-/// страницы **чужого** процесса, не убивая его — обычный `madvise` действует только
-/// на собственное адресное пространство.
-fn pageout(pid: u32) -> String {
-    let pidfd =
-        unsafe { libc::syscall(libc::SYS_pidfd_open, i32::try_from(pid).unwrap_or(-1), 0u32) };
-    if pidfd < 0 {
-        return errno_of(&std::io::Error::last_os_error());
+/// Дескриптор задачи. `pidfd_open` ищет pid через `find_vpid` (`kernel/pid.c`), то
+/// есть в **нашем** pid namespace — того же процесса, что показывает `/proc`.
+fn pidfd_of(pid: u32) -> std::io::Result<i32> {
+    let rc = unsafe { libc::syscall(libc::SYS_pidfd_open, i32::try_from(pid).unwrap_or(-1), 0u32) };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(rc as i32)
     }
-    let ranges = private_anon_ranges(pid);
-    let mut bytes: i64 = 0;
-    let mut refused = 0usize;
-    for (start, len) in ranges.iter().take(4096) {
-        let iov = libc::iovec {
-            iov_base: *start as *mut libc::c_void,
-            iov_len: *len,
-        };
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_process_madvise,
-                pidfd,
-                &iov as *const libc::iovec,
-                1usize,
-                libc::MADV_PAGEOUT,
-                0u32,
-            )
-        };
-        if rc >= 0 {
-            bytes += rc;
-        } else {
-            refused += 1;
+}
+
+/// Больше `UIO_MAXIOV` (`include/uapi/linux/uio.h:46`) за вызов не принимают, а
+/// областей у крупного процесса десятки тысяч: отсюда пакеты.
+const IOV_CHUNK: usize = 1024;
+
+/// Отказов подряд без единого успеха, после которых долбить бессмысленно: отказал
+/// канал (pidfd, права), а не отдельная область.
+const REFUSAL_STOP: usize = 16;
+
+fn errno_now() -> i32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+/// Сколько целых первых iovec покрывает `bytes`.
+///
+/// Ядро продвигает итератор только по удачным элементам (`mm/madvise.c
+/// vector_madvise`), поэтому частичный возврат всегда кратен длине целых iovec и
+/// однозначно переводится в их число.
+fn whole_iovs(iovs: &[libc::iovec], bytes: usize) -> usize {
+    let mut acc = 0usize;
+    let mut n = 0usize;
+    for v in iovs {
+        match acc.checked_add(v.iov_len) {
+            Some(sum) if sum <= bytes => {
+                acc = sum;
+                n += 1;
+            }
+            _ => break,
         }
     }
-    unsafe { libc::close(pidfd as i32) };
-    format!(
-        "выгружено {}, отказов по маппингам {refused}",
-        view::hum_u((bytes / 1024).max(0) as u64)
-    )
+    n
+}
+
+/// Один адрес отдельным вызовом: `0` — обработан, иначе настоящий errno отказа.
+fn madvise_one(pidfd: i32, iov: &libc::iovec, behavior: i32) -> i32 {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_process_madvise,
+            pidfd,
+            iov as *const libc::iovec,
+            1usize,
+            behavior,
+            0u32,
+        )
+    };
+    if rc < 0 {
+        errno_now()
+    } else {
+        0
+    }
+}
+
+/// Пакет адресов одним `process_madvise`.
+///
+/// `Ok(n)` — все `n` адресов пакета обработаны. `Err((n, errno))` — `n` первых
+/// прошли, а следующий отбит с этим errno; `n` всегда меньше длины пакета.
+///
+/// Подвох `vector_madvise`: при частичном успехе возвращается число
+/// **обработанных байт** (`ret = (total_len - iov_iter_count(iter)) ?: ret`), и
+/// errno после такого возврата — мусор от предыдущего системного вызова. Честный
+/// errno даёт только одинокий повтор спорного адреса: один iovec либо обрабатывается
+/// целиком, либо падает с настоящей ошибкой.
+fn madvise_batch(pidfd: i32, iovs: &[libc::iovec], behavior: i32) -> Result<usize, (usize, i32)> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_process_madvise,
+            pidfd,
+            iovs.as_ptr(),
+            iovs.len(),
+            behavior,
+            0u32,
+        )
+    };
+    if rc < 0 {
+        return Err((0, errno_now()));
+    }
+    let done = whole_iovs(iovs, rc as usize);
+    if done >= iovs.len() {
+        return Ok(iovs.len());
+    }
+    Err((done, madvise_one(pidfd, &iovs[done], behavior)))
+}
+
+/// `pidfd_open` + `process_madvise`: попросить ядро поработать со страницами
+/// **чужого** процесса, не убивая его — обычный `madvise` видит только собственное
+/// адресное пространство. Набор поведения строго ограничен (`mm/madvise.c
+/// process_madvise_remote_valid`): COLD/PAGEOUT/WILLNEED/COLLAPSE; `MADV_DONTNEED`
+/// чужой памяти запрещён, и мы его не предлагаем.
+///
+/// Число в ответе — **обработанные байты адреса**, а не освобождённые: PAGEOUT не
+/// трогает mlock и то, для чего нет свопа. Приписывать ему «свободно столько-то»
+/// было бы враньем, поэтому в тексте всегда обе величины — обработано и запрошено,
+/// а каждая отказавшая область названа именем и errno.
+fn madvise_pid(pid: u32, behavior: i32, label: &str) -> String {
+    let Ok(pidfd) = pidfd_of(pid) else {
+        return errno_of(&std::io::Error::last_os_error());
+    };
+    let ranges = private_anon_ranges(pid);
+    if ranges.is_empty() {
+        unsafe { libc::close(pidfd) };
+        return format!("{label}: у {pid} нет приватных анонимных областей");
+    }
+    let asked: usize = ranges.iter().map(|r| r.len).sum();
+    let mut applied = 0usize;
+    let mut done = 0usize;
+    // Отказавшие области, сгруппированные по errno: (errno, сколько, имя первой).
+    let mut refused: Vec<(i32, usize, String)> = Vec::new();
+    let mut halted: Option<(i32, &AnonRange)> = None;
+    let mut streak = 0usize;
+    // Режим «по одному адресу»: включается, если пакет отбивается целиком, хотя сам
+    // адрес рабочий (см. разбор внутри цикла).
+    let mut solo = false;
+    for chunk in ranges.chunks(IOV_CHUNK) {
+        let iovs: Vec<libc::iovec> = chunk
+            .iter()
+            .map(|r| libc::iovec {
+                iov_base: r.start as *mut libc::c_void,
+                iov_len: r.len,
+            })
+            .collect();
+        let mut at = 0usize;
+        while at < chunk.len() {
+            let hi = if solo { at + 1 } else { chunk.len() };
+            let (mut n, mut errno) = match madvise_batch(pidfd, &iovs[at..hi], behavior) {
+                Ok(n) => (n, 0),
+                Err(n_e) => n_e,
+            };
+            // Пакет отбит целиком до первого адреса — дело рук одного соседа:
+            // `import_iovec` проверяет весь список разом (`access_ok`), и адрес
+            // выше пользовательского предела роняет вызов целиком, маскируя настоящий
+            // отказ. Одинокий повтор спорного адреса различает эти два отказа: прошёл
+            // — виноват список, идём по одному адресу и не теряем остальное.
+            if n == 0
+                && errno != 0
+                && !solo
+                && applied == 0
+                && madvise_one(pidfd, &iovs[at], behavior) == 0
+            {
+                solo = true;
+                n = 1;
+                errno = 0;
+            }
+            applied += n;
+            done += chunk[at..at + n].iter().map(|r| r.len).sum::<usize>();
+            at += n;
+            if errno == 0 {
+                streak = 0;
+                break;
+            }
+            let bad = &chunk[at];
+            streak += 1;
+            if applied == 0 || streak >= REFUSAL_STOP {
+                halted = Some((errno, bad));
+                break;
+            }
+            match refused.iter_mut().find(|(e, _, _)| *e == errno) {
+                Some(slot) => slot.1 += 1,
+                None => refused.push((errno, 1, bad.name.clone())),
+            }
+            at += 1;
+        }
+        if halted.is_some() {
+            break;
+        }
+    }
+    unsafe { libc::close(pidfd) };
+    if applied == 0 {
+        // Ни одного адреса — это отказ всего канала, а не «ноль байт освобождено».
+        let errno = halted
+            .map(|(e, _)| e)
+            .or_else(|| refused.first().map(|(e, _, _)| *e))
+            .unwrap_or(libc::ENODATA);
+        let base = errno_of(&std::io::Error::from_raw_os_error(errno));
+        // Отказ по адресу (а не по правам) безымянный бессмысленен: без области его
+        // не отличить от отказа канала.
+        return match halted {
+            Some((libc::EFAULT, r)) | Some((libc::EINVAL, r)) | Some((libc::ENOMEM, r)) => {
+                format!("{base}, адрес «{}» 0x{:x}+{:#x}", r.name, r.start, r.len)
+            }
+            _ => base,
+        };
+    }
+    let (verb, note) = match behavior {
+        libc::MADV_COLD => (
+            "остужено",
+            "страницы ещё в RAM — ядро сбросит их при давлении",
+        ),
+        libc::MADV_PAGEOUT => ("выгружено", "без свопа страница осталась в RAM"),
+        _ => (
+            "обработано",
+            "поведение вне набора process_madvise_remote_valid",
+        ),
+    };
+    let mut s = format!(
+        "{label}: {verb} {} из {} адресов в {applied} областях ({note})",
+        view::hum_u((done / 1024) as u64),
+        view::hum_u((asked / 1024) as u64),
+    );
+    for (errno, n, name) in &refused {
+        s = format!(
+            "{s}, пропущено {n} («{name}»): errno {errno} ({})",
+            strerror(*errno)
+        );
+    }
+    if let Some((errno, r)) = &halted {
+        s = format!(
+            "{s}, остановлено на «{}» 0x{:x}+{:#x}: errno {errno} ({})",
+            r.name,
+            r.start,
+            r.len,
+            strerror(*errno)
+        );
+    }
+    s
 }
 
 fn errno_of(e: &std::io::Error) -> String {
@@ -968,6 +1328,155 @@ mod tests {
         }
     }
 
+    /// `root` внутри своего user namespace — это ещё не `process_madvise`: ядро
+    /// требует `CAP_SYS_NICE`, посчитанный в init userns (`mm/madvise.c`,
+    /// `capable()` = `ns_capable(&init_user_ns, ..)`). Состояние «uid 0, способности
+    /// есть, а ступень закрыта» обязано быть выразимо в правах, иначе gate снова
+    /// начнёт выводиться из `euid`.
+    #[test]
+    fn test_root_in_userns_is_not_enough_for_soft_steps() {
+        let rootless_caps = Availability {
+            madvise_remote: false,
+            ..av(true, true)
+        };
+        for a in [Action::Chill { pid: 7 }, Action::Pageout { pid: 7 }] {
+            let e = a.gate(&rootless_caps).unwrap_err();
+            assert!(
+                e.contains("init user namespace"),
+                "причина обязана быть настоящей, а не «мы не root»: {e}"
+            );
+            assert!(a.gate(&av(true, true)).is_ok());
+        }
+    }
+
+    /// Порядок боли: охладить легче, чем выгрузить; выгрузить легче, чем убить.
+    #[test]
+    fn test_soft_steps_sit_below_the_kill() {
+        let idx = |a: &Action| LADDER.iter().position(|s| *s == a.ladder()).unwrap();
+        let chill = idx(&Action::Chill { pid: 7 });
+        let pageout = idx(&Action::Pageout { pid: 7 });
+        let term = idx(&Action::Terminate { pid: 7 });
+        let kill = idx(&Action::Kill { pid: 7 });
+        assert!(chill < pageout, "MADV_COLD обязана быть мягче PAGEOUT");
+        assert!(pageout < term, "выгрузка обязана быть мягче SIGTERM");
+        assert!(term < kill, "SIGTERM обязана быть мягче SIGKILL");
+        // Мягкая ступень обратимости не обещает: страницы назад не вернуть.
+        assert!(Action::Chill { pid: 7 }.revert().is_none());
+    }
+
+    /// Запасной путь только по «механизма нет», а не по «цели нет».
+    #[test]
+    fn test_only_a_missing_channel_sends_the_signal_back_to_kill() {
+        for code in [libc::ENOSYS, libc::EPERM, libc::EACCES] {
+            let e = std::io::Error::from_raw_os_error(code);
+            assert!(pidfd_falls_back(&e), "errno {code} — это про канал");
+        }
+        for code in [libc::ESRCH, libc::EINVAL, libc::EPERM + 1] {
+            let e = std::io::Error::from_raw_os_error(code);
+            assert!(!pidfd_falls_back(&e), "errno {code} — это про цель");
+        }
+    }
+
+    /// Живой удар: сигнал обязан дойти до конкретной задачи, а журнал — хранить,
+    /// каким путём он шёл. Проба и исполнение обязаны согласиться.
+    #[test]
+    fn test_signal_goes_through_pidfd_when_the_probe_says_so() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = spawn_sleep();
+        let detail = signal(child.id(), libc::SIGKILL);
+        assert!(detail.starts_with("ok"), "сигнал не дошёл: {detail}");
+        assert_eq!(
+            detail.contains("pidfd"),
+            crate::ledger::pidfd_signal_works(),
+            "проба и исполнение разошлись: {detail}"
+        );
+        let st = child.wait().expect("дождаться ребёнка");
+        assert_eq!(
+            st.signal(),
+            Some(libc::SIGKILL),
+            "умер не от SIGKILL: {st:?}"
+        );
+    }
+
+    /// Проба построена по тексту `mm/madvise.c`; проверяем не любимый errno, а
+    /// совпадение модели с ядром. Расхождение — красный тест, а не молчаливая
+    /// ступень, которая «должна была работать».
+    #[test]
+    fn test_the_madvise_probe_agrees_with_the_kernel() {
+        let mut child = spawn_sleep();
+        assert!(
+            !private_anon_ranges(child.id()).is_empty(),
+            "не увидели адресов ребёнка — проверять нечего"
+        );
+        let detail = madvise_pid(child.id(), libc::MADV_COLD, "MADV_COLD");
+        let refused = detail.contains("errno");
+        assert_eq!(
+            crate::ledger::madvise_remote_allowed(),
+            !refused,
+            "проба говорит «{}», ядро ответило «{detail}»",
+            crate::ledger::madvise_remote_allowed()
+        );
+        let _ = signal(child.id(), libc::SIGKILL);
+        let _ = child.wait();
+    }
+
+    /// Единственный случай, который ядро открывает всем без исключений: `mm ==
+    /// current->mm`, то есть свой адрес через pidfd. Если он откажет — значит дело
+    /// не в правах, а в нашем вызове (номер, iovec, `flags`), и этот тест отделён
+    /// от прошлого именно поэтому.
+    #[test]
+    fn test_madvise_reaches_our_own_address_space() {
+        // Границы строго по странице: ядро разбирает iovec как VMA-диапазон и на
+        // неровном адресе отвечает EINVAL целиком, без частичного прогона.
+        let len = 4usize << 20;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED, "не отображали себе память");
+        unsafe { libc::memset(p, 1, len) };
+        let iov = libc::iovec {
+            iov_base: p,
+            iov_len: len,
+        };
+        let pidfd = pidfd_of(std::process::id()).expect("pidfd себя");
+        for beh in [libc::MADV_COLD, libc::MADV_PAGEOUT] {
+            assert_eq!(madvise_one(pidfd, &iov, beh), 0, "свой mm отказал");
+        }
+        unsafe { libc::close(pidfd) };
+        unsafe { libc::munmap(p, len) };
+    }
+
+    /// Несовпадение момента старта — единственное доказательство подмены номера,
+    /// которое у нас есть. Его отсутствие доказательством подмены не считается.
+    #[test]
+    fn test_a_restarted_pid_is_refused_and_an_absent_one_is_not() {
+        let mut e = engine();
+        assert!(
+            e.check_identity(424_242).is_ok(),
+            "нет данных — нет и отказа"
+        );
+        let me = std::process::id();
+        let real = crate::ledger::processes::starttime(me).expect("свой stat читается");
+        e.identity.insert(me, real);
+        assert!(
+            e.check_identity(me).is_ok(),
+            "живой процесс с известным моментом старта не может быть «подменён»"
+        );
+        e.identity.insert(me, real ^ 7);
+        let d = e.check_identity(me).unwrap_err().0;
+        assert!(
+            d.contains("переиспользован"),
+            "отказ обязан назвать причину: {d}"
+        );
+    }
+
     #[test]
     fn test_guard_protects_init_self_and_parent() {
         let g = Guard::current();
@@ -1098,9 +1607,12 @@ mod tests {
         let mut child = spawn_sleep();
         let pid = child.id();
         let o = e.run(&Action::Kill { pid }, false);
-        assert_eq!(o.detail, "ok", "SIGKILL своего ребёнка обязан пройти: {o}");
+        assert!(
+            o.detail.starts_with("ok"),
+            "SIGKILL своего ребёнка обязан пройти: {o}"
+        );
         let _ = child.wait();
-        assert_eq!(o.step, LADDER[8]);
+        assert_eq!(o.step, LADDER[9]);
     }
 
     /// Ступень 2 в бою: процесс обязан встать и обязаны его разморозить.
@@ -1110,7 +1622,7 @@ mod tests {
         let mut child = spawn_sleep();
         let pid = child.id();
         let o = e.run(&Action::Stop { pid }, false);
-        assert_eq!(o.detail, "ok", "SIGSTOP: {o}");
+        assert!(o.detail.starts_with("ok"), "SIGSTOP: {o}");
         assert_eq!(
             wait_state(pid, 'T'),
             Some('T'),
@@ -1180,19 +1692,33 @@ mod tests {
         assert!(o.detail.contains("errno"), "{o}");
     }
 
+    /// Мягкая ступень на живом процессе. Исход здесь **не** задан: чужое `mm` ядро
+    /// отдаёт только владеющему `CAP_SYS_NICE` в **начальном** user namespace
+    /// (`capable()`, а не `ns_capable()`), а наша песочница — вложенная (`uid_map
+    /// 0 1000 1`), и полный `CapEff` её не спасает (проверено зондой: `EPERM`, хотя
+    /// `CapEff = 0x1ffffffffff`). Поэтому проверка проверяет не «успех», а честность:
+    /// либо область обработана, либо назван errno — и то и другое обязано
+    /// соответствовать пробе прав.
     #[test]
-    fn test_pageout_runs_on_our_own_child() {
+    fn test_soft_step_reports_the_kernel_verdict() {
         let mut e = engine();
         let mut child = spawn_sleep();
         let pid = child.id();
+        assert!(
+            private_anon_ranges(pid)
+                .iter()
+                .all(|r| r.start < 0xffff_0000_0000_0000),
+            "адрес ядра просочился в список выгрузки"
+        );
         let o = e.run(&Action::Pageout { pid }, false);
         e.run(&Action::Kill { pid }, false);
         let _ = child.wait();
-        assert!(
-            o.detail.contains("выгружено"),
-            "ступень 6 не отработала: {o}"
-        );
-        assert!(o.step == LADDER[6], "{o}");
+        assert!(o.step == LADDER[7], "{o}");
+        let worked = o.detail.contains("выгружено");
+        let refused = o.detail.contains("errno");
+        assert!(worked || refused, "ни обработки, ни отказа: {o}");
+        assert_ne!(worked, refused, "двойной ответ: {o}");
+        assert_eq!(worked, crate::ledger::madvise_remote_allowed(), "{o}");
     }
 
     /// Мягкие цели берутся из того же порядка, что и сетка, — иначе клавиша `s`
@@ -1241,8 +1767,85 @@ mod tests {
         let pid = std::process::id();
         let ranges = private_anon_ranges(pid);
         assert!(!ranges.is_empty(), "у живого процесса анонимные стеки есть");
-        assert!(ranges.iter().all(|(_, len)| *len > 0));
+        assert!(ranges.iter().all(|r| r.len > 0 && !r.name.is_empty()));
         assert!(private_anon_ranges(2_147_483_646).is_empty());
+    }
+
+    /// Именованные анонимные области — настоящая память процесса. По прежнему
+    /// признаку «имени нет» `[heap]`, `[stack]` и `[anon:…]` молча выпадали, и
+    /// ступень рапортовала про выгрузку половины адреса.
+    #[test]
+    fn test_named_anon_ranges_are_not_skipped() {
+        let maps = "\
+55d32ec00000-55d32ec21000 rw-p 00000000 00:00 0 
+55d32ec21000-55d32ec42000 rw-p 00000000 00:00 0 [heap]
+7f0c34000000-7f0c34021000 rw-s 00000000 00:00 0 /dev/shm/blob
+7ffd12340000-7ffd12361000 rw-p 00000000 00:00 0 [stack]
+7f0c33f00000-7f0c33f01000 rw-p 00000000 00:00 0 [anon:scudo:primary]
+7ffd12400000-7ffd12401000 r--p 00000000 00:00 0 [vvar]
+7ffd12401000-7ffd12402000 r-xp 00000000 00:00 0 [vdso]
+ffffffffff600000-ffffffffff601000 r-xp 00000000 00:00 0 [vsyscall]
+7f0c33e00000-7f0c33e25000 r--p 00000000 08:01 12345 /lib/libc.so.6
+";
+        let got: Vec<(usize, usize, String)> = anon_ranges_of(maps)
+            .into_iter()
+            .map(|r| (r.start, r.len, r.name))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0x55d3_2ec0_0000, 0x21000, "?".into()),
+                (0x55d3_2ec2_1000, 0x21000, "[heap]".into()),
+                (0x7ffd_1234_0000, 0x21000, "[stack]".into()),
+                (0x7f0c_33f0_0000, 0x1000, "[anon:scudo:primary]".into()),
+            ],
+            "общий (`s`) анонимный маппинг и файл — не наша память; `[vvar]`, `[vdso]` \
+             и `[vsyscall]` — страницы, которые ядро пришило само"
+        );
+        // `[vsyscall]` — не просто лишняя строка: её адрес выше пользовательского
+        // предела, и `import_iovec` из-за неё отбивает ВЕСЬ пакет в EFAULT, маскируя
+        // настоящий отказ. Проверка держит это на месте и на живых `maps`.
+        assert!(
+            !got.iter().any(|r| r.0 >= 0xffff_0000_0000_0000),
+            "адрес ядра в списке: {got:?}"
+        );
+        // Ядро берёт iovec как VMA-диапазон: кривая граница = EINVAL всему вызову.
+        // Из `maps` границы приходят постранично — инвариант на месте.
+        assert!(
+            got.iter().all(|r| r.0 % 4096 == 0 && r.1 % 4096 == 0),
+            "непостраничная граница: {got:?}"
+        );
+    }
+
+    /// Соседние области не склеиваем: ядро идёт по VMA, и адрес через границу
+    /// (стек плюс сразу примыкающий vdso) роняет весь вызов в EFAULT — вместе со
+    /// здоровой кучей. Дальность пакета даёт `IOV_CHUNK`, а не склейка.
+    #[test]
+    fn test_anon_ranges_never_bridge_a_vma_boundary() {
+        let maps = "\
+7f0000000000-7f0000001000 rw-p 00000000 00:00 0 
+7f0000001000-7f0000002000 rw-p 00000000 00:00 0 
+";
+        let ranges = anon_ranges_of(maps);
+        assert_eq!(ranges.len(), 2, "граница VMA обязана остаться границей");
+        assert_eq!(ranges[0].len, 0x1000);
+        assert_eq!(ranges[1].start, 0x7f00_0000_1000);
+    }
+
+    /// Частичный возврат `vector_madvise` раскладывается в число удачных iovec:
+    /// ядро продвигает итератор только целиком по удачным элементам.
+    #[test]
+    fn test_whole_iovs_decodes_the_kernel_byte_count() {
+        let iov = |n: usize| libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: n,
+        };
+        let iovs = [iov(0x1000), iov(0x2000), iov(0x1000)];
+        assert_eq!(whole_iovs(&iovs, 0), 0, "ни одного");
+        assert_eq!(whole_iovs(&iovs, 0x1000), 1);
+        assert_eq!(whole_iovs(&iovs, 0x3000), 2);
+        assert_eq!(whole_iovs(&iovs, 0x4000), 3, "весь пакет");
+        assert_eq!(whole_iovs(&iovs, 0x3001), 2, "в чужой iovec не заглядываем");
     }
 
     #[test]
@@ -1286,7 +1889,7 @@ mod tests {
         let mut j = Journal::default();
         j.push(Outcome {
             action: "SIGKILL 4242".into(),
-            step: LADDER[8],
+            step: LADDER[9],
             dry_run: false,
             detail: "errno 3 (ESRCH)".into(),
             released_kb: -12,
@@ -1307,11 +1910,11 @@ mod tests {
     #[test]
     fn test_ladder_ordered_by_reversibility() {
         assert_eq!(LADDER[0], "наблюдать");
-        assert_eq!(LADDER[8], "убить (SIGKILL)");
+        assert_eq!(LADDER[9], "убить (SIGKILL)");
         let ghosts = LADDER.iter().position(|s| s.contains("shmem")).unwrap();
         let kill = LADDER.iter().position(|s| s.contains("SIGKILL")).unwrap();
         assert!(ghosts < kill, "призраков убираем до убийства");
-        // Каждая ступень 1..8 представлена хотя бы одним действием.
+        // Каждая ступень 1..9 представлена хотя бы одним действием.
         for step in &LADDER[1..] {
             assert!(
                 [
@@ -1328,6 +1931,7 @@ mod tests {
                         kb: 1
                     },
                     Action::RemoveShm { shmid: 1 },
+                    Action::Chill { pid: 1 },
                     Action::Pageout { pid: 1 },
                     Action::Terminate { pid: 1 },
                     Action::Kill { pid: 1 },
