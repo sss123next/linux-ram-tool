@@ -568,7 +568,7 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
     }
     let mut scope = vec![
         if tree.flat {
-            t!("плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет").into()
+            t!("плоский список по «своему» (оно складывается), «поддерево» через уровень — нет; «?» в хвосте, а не как ноль").into()
         } else {
             t!("дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел").into()
         },
@@ -2107,13 +2107,24 @@ pub fn ranked_processes(s: &Snapshot) -> Vec<&crate::ledger::processes::ProcMem>
 /// Как показывать cgroup-плоскость. Живёт в `App` и передаётся всем, кто переводит
 /// номер ряда в адресат: разойдутся порядок грида и порядок целей — «c» ударит не по
 /// тому cgroup, и молча.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tree {
-    /// `false` — дерево: отступ по глубине, родитель раньше ребёнка, свёрнутые ветки
-    /// скрыты. `true` — плоский список, отсортированный по занимаемой памяти.
+    /// `true` — плоский список по убыванию «своего» (по умолчанию). `false` — дерево:
+    /// отступ по глубине, родитель раньше ребёнка, свёрнутые ветки скрыты.
     pub flat: bool,
     /// Полные пути свёрнутых узлов (как в `CgroupMem.path`).
     pub folded: std::collections::BTreeSet<String>,
+}
+
+impl Default for Tree {
+    /// Плоский список: на живом хосте дерево — это прокрутка, а вопрос всегда один —
+    /// «кто держит память». Форма иерархии никуда не делась, она под `v`.
+    fn default() -> Self {
+        Self {
+            flat: true,
+            folded: std::collections::BTreeSet::new(),
+        }
+    }
 }
 
 impl Tree {
@@ -2134,17 +2145,23 @@ impl Tree {
 /// Ряды плоскости cgroup: без корня — его память равна сумме детей и второе
 /// «максимум» только маскировало бы настоящего владельца.
 ///
-/// В дереве порядок — обход (родитель раньше детей), а отступ рисует `depth`. В
-/// плоском режиме иерархии нет и порядок «как в обходе» не значит ничего: ряды встают
-/// по убыванию занимаемой памяти.
+/// По умолчанию — плоский список по убыванию «своего»: `own_kb` отвечает на вопрос
+/// «сколько узел держит сам» и только она складывается (колонка «своё» и итог считают
+/// её). `current` для порядка не годится: он иерархичен, и первыми строками списка
+/// оказались бы родители, чья цифра уже содержит детей, показанных ниже.
+///
+/// В дереве порядок — обход (родитель раньше детей), а отступ рисует `depth`.
 pub fn plane_cgroups<'a>(s: &'a Snapshot, tree: &Tree) -> Vec<&'a cgroup::CgroupMem> {
     let mut rows: Vec<&'a cgroup::CgroupMem> =
         s.owners.cgroups.iter().filter(|c| c.depth > 0).collect();
     if tree.flat {
-        rows.sort_by(|a, b| {
-            b.current_kb
-                .cmp(&a.current_kb)
-                .then_with(|| a.path.cmp(&b.path))
+        rows.sort_by(|a, b| match (held_kb(a), held_kb(b)) {
+            (Some(x), Some(y)) => y.cmp(&x).then_with(|| a.path.cmp(&b.path)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => tail_rank(a)
+                .cmp(&tail_rank(b))
+                .then_with(|| a.path.cmp(&b.path)),
         });
         return rows;
     }
@@ -2152,6 +2169,29 @@ pub fn plane_cgroups<'a>(s: &'a Snapshot, tree: &Tree) -> Vec<&'a cgroup::Cgroup
         rows.retain(|c| !hidden_by(&tree.folded, &c.path));
     }
     rows
+}
+
+/// Чем измерить «реально занятое». `own_mismatch` — это `own_kb`, срезанное до нуля,
+/// потому что дети перевесили `current` предка; рядить такой узел по нулю — значит
+/// выдать расход за пустоту. У `has_current == false` та же природа: причина живёт в
+/// [`cgroup::MemMissing`] и обязана остаться причиной, а не 0 байтами.
+fn held_kb(c: &cgroup::CgroupMem) -> Option<u64> {
+    (c.has_current && !c.own_mismatch).then_some(c.own_kb)
+}
+
+/// Порядок хвоста — среди рядов, которыми нечем измерить: сначала настоящие дыры
+/// (нечитаемое и причина, не названная никем), затем то, что не измерено по устройству
+/// cgroup v2 (неделегированный `memory`, корень без `memory.current`).
+fn tail_rank(c: &cgroup::CgroupMem) -> u8 {
+    if c.own_mismatch {
+        1
+    } else {
+        match &c.mem_missing {
+            Some(cgroup::MemMissing::NotDelegated) => 2,
+            Some(cgroup::MemMissing::Root) => 3,
+            _ => 0,
+        }
+    }
 }
 
 /// Скрыт ли узел за свёрнутой веткой. Совпадение обязательно по границе имени:
@@ -2440,6 +2480,15 @@ mod tests {
     use super::*;
     use fixture::snapshot as fx;
 
+    /// Дерево просят явно: вид по умолчанию теперь плоский, а тестам про отступы и
+    /// свёртки нужен именно тот вид, где они есть.
+    fn tree_view() -> Tree {
+        Tree {
+            flat: false,
+            folded: Default::default(),
+        }
+    }
+
     #[test]
     fn test_hum_uses_binary_units() {
         assert_eq!(hum_u(1024 * 1024), "1.0 GiB");
@@ -2523,7 +2572,7 @@ mod tests {
 
     #[test]
     fn test_cgroup_grid_strips_prefix_and_shows_shmem() {
-        let g = cgroup_grid(&fx(), &Tree::default());
+        let g = cgroup_grid(&fx(), &tree_view());
         let row = g
             .rows
             .iter()
@@ -2554,7 +2603,7 @@ mod tests {
     /// `memory.current` обязана быть строка с причиной.
     #[test]
     fn test_cgroup_grid_explains_missing_memory_interface() {
-        let g = cgroup_grid(&fx(), &Tree::default());
+        let g = cgroup_grid(&fx(), &tree_view());
         let row = g
             .rows
             .iter()
@@ -2570,7 +2619,7 @@ mod tests {
             note.get(0).contains("иерархически"),
             "иерархические колонки обязаны быть подписаны: {note:?}"
         );
-        let d = cgroup_detail(&fx(), 2, &Tree::default());
+        let d = cgroup_detail(&fx(), 2, &tree_view());
         let text: String = d
             .iter()
             .map(|t| t.text.clone())
@@ -2908,37 +2957,88 @@ mod tests {
         assert_eq!(g.rows[0].get(1), "2");
     }
 
-    /// Порядок рядов — единый источник истины для сетки, drill-down и целей. В дереве
-    /// предок обязан идти раньше потомка; в плоском режиме ряды встают по памяти,
-    /// потому что без иерархии порядок обхода не значит ничего.
+    /// Порядок рядов — единый источник истины для сетки, drill-down и целей. По
+    /// умолчанию — плоский список по «своему»: оно аддитивно и именно оно стоит в
+    /// колонке и в итоге. В дереве предок обязан идти раньше потомка.
     #[test]
-    fn test_cgroup_order_is_tree_by_default_and_by_memory_when_flat() {
+    fn test_cgroup_order_is_flat_by_default_and_by_parent_when_tree() {
         let s = fx();
         let rows = plane_cgroups(&s, &Tree::default());
         let paths: Vec<&str> = rows.iter().map(|c| c.path.as_str()).collect();
-        let pos = |p: &str| paths.iter().position(|x| *x == p).expect("ряд должен быть");
+        assert_eq!(
+            paths.first(),
+            Some(&"/sys/fs/cgroup/user.slice/container"),
+            "первым — тот, кто держит память сам: {paths:?}"
+        );
+        assert_eq!(
+            rows[0].own_kb,
+            512 * 1024,
+            "ряд обязан идти за своим числом"
+        );
+        // Сортировка по иерархичному `current` поставила бы выше `user.slice`
+        // (600 MiB), который сам держит 88 MiB, — то есть пустоту с чужими деньгами.
+        assert_eq!(
+            paths.get(1),
+            Some(&"/sys/fs/cgroup/user.slice"),
+            "по убыванию «своего»: {paths:?}"
+        );
+        assert!(
+            !rows.iter().any(|c| c.depth == 0),
+            "корень не становится рядом ни в одном режиме"
+        );
+        let own: Vec<u64> = rows.iter().copied().filter_map(held_kb).collect();
+        assert!(own.windows(2).all(|w| w[0] >= w[1]), "{own:?}");
+        // Ряд, которому нечем измерить, не имеет права встать туда, где его «?»
+        // читается как ноль: он уходит в хвост, а не «на дно по памяти».
+        assert_eq!(
+            paths.last(),
+            Some(&"/sys/fs/cgroup/user.slice/container/unpriv"),
+            "без memory.current — в хвосте: {paths:?}"
+        );
+        assert!(
+            !rows.last().unwrap().has_current,
+            "хвост — ровно про такие ряды"
+        );
+        // Дерево остаётся деревом: обход, родитель раньше детей.
+        let tpaths: Vec<&str> = plane_cgroups(&s, &tree_view())
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        let pos = |p: &str| {
+            tpaths
+                .iter()
+                .position(|x| *x == p)
+                .expect("ряд должен быть")
+        };
         assert!(
             pos("/sys/fs/cgroup/user.slice") < pos("/sys/fs/cgroup/user.slice/container"),
-            "родитель раньше ребёнка: {paths:?}"
+            "родитель раньше ребёнка: {tpaths:?}"
         );
         assert!(
             pos("/sys/fs/cgroup/user.slice/container")
                 < pos("/sys/fs/cgroup/user.slice/container/unpriv"),
-            "дерево обходится сверху вниз: {paths:?}"
+            "дерево обходится сверху вниз: {tpaths:?}"
         );
-        let flat = plane_cgroups(
-            &s,
-            &Tree {
-                flat: true,
-                folded: Default::default(),
-            },
-        );
-        let cur: Vec<u64> = flat.iter().map(|c| c.current_kb).collect();
-        assert!(cur.windows(2).all(|w| w[0] >= w[1]), "{cur:?}");
-        assert_eq!(cur[0], 600 * 1024, "первым — самый тяжёлый узел");
+    }
+
+    /// Подпись под плоским списком обязана называть ключ сортировки: без двух колонок
+    /// «своё» и «поддерево» выглядят как одна и та же память дважды, а хвост из «?» —
+    /// как пустые cgroup.
+    #[test]
+    fn test_flat_caption_names_the_sort_key_and_the_tail() {
+        let note = cgroup_grid(&fx(), &Tree::default())
+            .rows
+            .last()
+            .expect("подпись скопки колонок")
+            .get(0)
+            .to_string();
         assert!(
-            !flat.iter().any(|c| c.depth == 0),
-            "корень не становится рядом ни в одном режиме"
+            note.contains("по «своему»"),
+            "ключ сортировки обязан быть назван: {note}"
+        );
+        assert!(
+            note.contains("в хвосте"),
+            "хвост обязан быть подписан: {note}"
         );
     }
 
@@ -2954,8 +3054,8 @@ mod tests {
                 .find(|r| r.get(0).starts_with("ИТОГО"))
                 .map(|r| r.get(1).to_string())
         };
-        let before = total_of(&cgroup_grid(&s, &Tree::default())).expect("итог");
-        let mut tree = Tree::default();
+        let before = total_of(&cgroup_grid(&s, &tree_view())).expect("итог");
+        let mut tree = tree_view();
         let parent = "/sys/fs/cgroup/user.slice";
         assert!(
             tree.toggle(parent, true),

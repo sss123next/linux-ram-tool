@@ -114,8 +114,8 @@ pub struct App {
     /// По умолчанию — боевой режим выключен: клавиша `c` сначала только показывает,
     /// что бы произошло. `d` переключает.
     pub dry_run: bool,
-    /// Как показывать cgroup-плоскость: дерево (по умолчанию) или плоский список по
-    /// памяти. Состояние живёт здесь и уходит и в грид, и в drill-down, и в цели:
+    /// Как показывать cgroup-плоскость: плоский список по «своему» (по умолчанию) или
+    /// дерево. Состояние живёт здесь и уходит и в грид, и в drill-down, и в цели:
     /// порядок рядов и порядок адресатов обязаны быть одним и тем же порядком.
     pub cgroups: view::Tree,
     /// Что нашли «внутри» домена namespaces. Хранится вместе с `leader`: снимок
@@ -791,9 +791,9 @@ impl App {
                 }
                 false
             }
-            // `v` — режим cgroup-плоскости: дерево ↔ плоский список по памяти. По
-            // умолчанию дерево, потому что иерархия и есть смысл cgroup; плоский вид
-            // нужен, чтобы найти владельца, не разбираясь в дереве.
+            // `v` — режим cgroup-плоскости: плоский список по «своему» ↔ дерево. По
+            // умолчанию плоский: вопрос на живой машине «кто держит память», а дерево
+            // на сотни cgroup — это прокрутка. Иерархия остаётся под той же клавишей.
             KeyCode::Char('v') if self.plane == Plane::Cgroup => {
                 self.pending = None;
                 self.cgroups.flat = !self.cgroups.flat;
@@ -801,10 +801,21 @@ impl App {
                 self.clamp_sel(rows);
                 self.say(
                     if self.cgroups.flat {
-                        "cgroup: плоский список по убыванию памяти"
+                        "cgroup: плоский список по «своему» — по убыванию, «?» в хвосте"
                     } else {
                         "cgroup: дерево, родитель раньше детей"
                     },
+                    Tone::Muted,
+                );
+                false
+            }
+            // `o` на плоском списке — отказ, а не тишина: клавиша знает про свёртки,
+            // а свёрток здесь нет, и молчаливое «ничего не произошло» читалось бы как
+            // «свернуть нечего», хотя на самом деле смотреть надо в дереве.
+            KeyCode::Char('o') if self.plane == Plane::Cgroup && self.cgroups.flat => {
+                self.pending = None;
+                self.say(
+                    "cgroup: в плоском списке сворачивать нечего — все ряды уже на экране; v вернёт дерево",
                     Tone::Muted,
                 );
                 false
@@ -1109,6 +1120,12 @@ fn draw(f: &mut Frame, app: &mut App) {
         if app.sel < app.viewport {
             app.viewport = app.sel;
         }
+        // Окно не имеет права уезжать за последний полный экран: `G` ставит
+        // `viewport` на выбранный ряд, и если ниже строк меньше высоты окна, под
+        // курсором оставалась дыра из пустых строк — ровно там, где лежат
+        // `ИТОГО`, причины «?» и подпись ключа сортировки.
+        let data_h = lines.len().saturating_sub(2);
+        app.viewport = app.viewport.min(data_h.saturating_sub(rows_h));
     }
     // Тон берём по индексу строки кадра, а не по содержимому: цвет обязан ехать со
     // своей строкой, даже когда две строки выглядят одинаково.
@@ -1445,7 +1462,7 @@ mod tests {
         }
     }
 
-    /// Дерево cgroup рисуется целиком и рядом со слепыми зонами, поэтому адрес
+    /// Список cgroup рисуется целиком и рядом со слепыми зонами, поэтому адрес
     /// «последний ряд» обязан попадать в слепую зону, а не в служебную строку.
     #[test]
     fn test_cgroup_selection_addresses_blind_spots_after_the_tree() {
@@ -1456,7 +1473,7 @@ mod tests {
         assert_eq!(
             a.selectable(),
             tree + blind,
-            "адресация = дерево + слепые зоны"
+            "адресация = ряды + слепые зоны"
         );
         a.sel = tree;
         let texts: Vec<String> = a.detail_lines().iter().map(|t| t.text.clone()).collect();
@@ -1464,7 +1481,7 @@ mod tests {
             texts
                 .iter()
                 .any(|t| t.contains("СЛЕПАЯ") || t.contains("слеп")),
-            "первый ряд после дерева — слепая зона: {texts:?}"
+            "первый ряд после списка — слепая зона: {texts:?}"
         );
     }
 
@@ -1652,13 +1669,24 @@ mod tests {
         let mut a = app();
         a.set_plane(Plane::Cgroup);
         let rows = a.selectable();
-        assert!(!a.cgroups.flat, "по умолчанию — дерево");
+        assert!(a.cgroups.flat, "по умолчанию — плоский список по «своему»");
         a.on_key(KeyCode::Char('v'), KeyModifiers::NONE);
-        assert!(a.cgroups.flat, "`v` переводит в плоский список");
+        assert!(!a.cgroups.flat, "`v` переводит в дерево");
         assert!(a.pending.is_none(), "смена вида не взводит действие");
         a.on_key(KeyCode::Char('v'), KeyModifiers::NONE);
-        assert!(!a.cgroups.flat, "`v` возвращает в дерево");
+        assert!(a.cgroups.flat, "`v` возвращает в плоский список");
+        // `o` в плоском списке обязана отказаться словами, а не промолчать: клавиша
+        // обещает свёртку, которой в этом виде нет.
+        a.on_key(KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(a.cgroups.folded.is_empty(), "в плоском списке свёрток нет");
+        assert_eq!(a.selectable(), rows, "отказ не тронул список");
+        assert!(
+            a.status.contains("все ряды уже на экране"),
+            "отказ обязан быть объяснён: {}",
+            a.status
+        );
         // Сворачиваем родительский узел (первый ряд дерева).
+        a.on_key(KeyCode::Char('v'), KeyModifiers::NONE);
         let parent = view::plane_cgroups(&a.snap, &a.cgroups)[0].path.clone();
         a.sel = 0;
         a.on_key(KeyCode::Char('o'), KeyModifiers::NONE);
@@ -1690,7 +1718,7 @@ mod tests {
         assert!(!a.cgroups.folded.contains(leaf.as_str()), "{leaf}");
         assert_eq!(a.selectable(), before, "отказ не должен менять список");
         assert!(
-            a.status.contains("сворачивать нечего"),
+            a.status.contains("детей в нашем дереве нет"),
             "отказ обязан быть объяснён: {}",
             a.status
         );
@@ -2114,6 +2142,65 @@ mod tests {
             text.contains(want.trim_end()),
             "выбранная строка «{want}» не доехала до экрана (окно {})",
             a.viewport
+        );
+    }
+
+    /// Последний экран обязан быть полным. `G` ставит окно на выбранный ряд, и
+    /// когда ниже строк не хватает на высоту окна, остаток заливалось пустотой —
+    /// как раз там, где `ИТОГО`, причины «?» и подпись ключа сортировки: живое
+    /// дерево из ~240 рядов на терминале 45 строк показывало 28 пустых строк.
+    #[test]
+    fn test_the_last_screen_is_full_not_a_hole() {
+        let mut a = app();
+        a.set_plane(Plane::Cgroup);
+        a.jump_sel(true, a.selectable());
+        let lines_of_grid = row_lines(&a.grid(), 108);
+        let data_h = lines_of_grid.len() - 2;
+        let caption = lines_of_grid
+            .last()
+            .map(|l| l.trim_end().to_string())
+            .expect("подпись ключа сортировки — последний ряд грида");
+        // Высота кадра подобрана так, чтобы под курсором оказалось меньше рядов,
+        // чем влезает в окно, — ровно та ситуация, в которой дыра и появляется.
+        // Высота окна берётся из кадра (рамка таблицы), а не из формул раскладки:
+        // иначе тест проверял бы свои же допущения, а не экран.
+        let shot = screen(&mut a, 110, 18);
+        let lines: Vec<&str> = shot.lines().collect();
+        let top = lines
+            .iter()
+            .rposition(|l| l.starts_with('┌'))
+            .expect("верхняя рамка таблицы");
+        let bottom = lines
+            .iter()
+            .rposition(|l| l.starts_with('└'))
+            .expect("нижняя рамка таблицы");
+        let rows_h = (bottom - top + 1) - 2 - 2;
+        assert!(
+            data_h.saturating_sub(a.sel + 1) < rows_h,
+            "иначе проверка пуста: под курсором {} рядов при окне {} — дыре неоткуда взяться",
+            data_h.saturating_sub(a.sel + 1),
+            rows_h
+        );
+        assert!(
+            a.viewport + rows_h <= data_h,
+            "окно вылезло за последний ряд: {} + {} > {} — пустых строк под ним {}",
+            a.viewport,
+            rows_h,
+            data_h,
+            a.viewport + rows_h - data_h
+        );
+        let last_row: String = lines[bottom - 1]
+            .chars()
+            .filter(|c| *c != '│' && *c != ' ')
+            .collect();
+        assert!(
+            !last_row.is_empty(),
+            "под выбранным рядом дыра из пустых строк (окно {})",
+            a.viewport
+        );
+        assert!(
+            shot.contains(&caption),
+            "ряд-подпись не доехал до последнего экрана: «{caption}»"
         );
     }
 

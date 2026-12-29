@@ -207,8 +207,8 @@ msgstr "memory"
 msgid "память charge'ится в {} — за изоляцию отвечает не cgroup"
 msgstr "memory is charged to {} — isolation is enforced by something other than this cgroup"
 
-msgid "плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет"
-msgstr "flat list by descending memory: “own” adds up, “subtree” across a level — it does not"
+msgid "плоский список по «своему» (оно складывается), «поддерево» через уровень — нет; «?» в хвосте, а не как ноль"
+msgstr "flat list by “own” (it adds up), “subtree” across a level — it does not; “?” rows sort last, not as zero"
 
 msgid "поддерево {} · своё {} · depth {}"
 msgstr "subtree {} · own {} · depth {}"

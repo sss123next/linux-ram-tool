@@ -4,8 +4,8 @@
 
 **用 Rust 编写的 Linux 内存全量记账:收支是对得上的,不是「应该对得上」。**
 
-状态:**可用的程序**(2026 年 12 月)。`src/` 中共 14 546 行 Rust,其中
-4 486 行是测试;237 个测试(lib 230 个 + 二进制 7 个),
+状态:**可用的程序**(2026 年 12 月)。`src/` 中共 14 733 行 Rust,其中
+4 557 行是测试;239 个测试(lib 232 个 + 二进制 7 个),
 `nix develop --command cargo build` 可以构建。TUI 里六个平面,给脚本用的
 `--json`,执行动作的 `--act`,三种界面语言。
 
@@ -65,10 +65,13 @@ MemTotal − MemFree = AnonPages + Cached + Buffers
 「幽灵进程」(内存被持有,进程在 `/proc` 里不存在)——都参与计数,单列成块,并写明
 原因。盲区内存已测量、已计入收支:丢的是名字,不是字节。
 
-**cgroup 树。** 父先于子,按 `depth` 缩进,折叠子树时留一行
-`⋮ 已折叠 N——它们的「自有」在这里,内存没消失`。「自有」可加,所以 `合计` 是诚实的;
-`current` 不能跨层级相加,带「子树」的行也同样标注。`合计` 按**全部**行计算,包含
-被藏起来的;折叠状态进入 `frame_sig`,画面不会各画各的。
+**cgroup:平铺列表与树。** 默认是平铺列表,按「自有」从大到小——它是唯一可加的度量,
+回答的正是「谁占着内存」。不按 `current` 排序:它是跨层级的,排在前面的会是那些自己
+什么也没占的父级;没法测量的行不是排到零上,而是带着原因退到队尾。`v` 是树:父先于子,
+按 `depth` 缩进,折叠子树时留一行 `⋮ 已折叠 N——它们的「自有」在这里,内存没消失`;
+在树之外 `o` 用文字拒绝,而不是沉默。`current` 不能跨层级相加,所以 `合计` 只按「自有」
+算,且按**全部**行计算,包含被藏起来的;翻到末尾的画面是满的——`合计`、`?` 的原因和
+排序说明不会藏在一串空行后面;视图状态与折叠都进入 `frame_sig`,画面不会各画各的。
 
 **namespace 与进入内部。** 进程的内部编号取自 `NStgid`(从初始 pid namespace 起的
 链条),挂载点取自 `/proc/<领导者>/mountinfo`,别人 tmpfs 里的内容通过
@@ -144,7 +147,7 @@ dry-run: ничего не изменено; повторите с --apply
 | `z` | 回滚最近一步可回滚的操作 |
 | `s` / `o` / `p`(进程) | `SIGSTOP`/`SIGCONT`、chill(`madvise`)、换出页面 |
 | `f` / `h` / `x`(cgroup) | `freeze`/`thaw`、`memory.high` 上限、reclaim |
-| `v` / `o`(cgroup) | 平铺列表 ↔ 树,折叠/展开子树 |
+| `v` / `o`(cgroup) | 平铺列表按「自有」(默认)↔ 树;`o` 折叠子树——且只在树里 |
 | `t` / `l` | 调色板 / 界面语言 |
 | `q`、`Ctrl+C` | 退出(两者都会把终端恢复原状) |
 
@@ -155,7 +158,7 @@ dry-run: ничего не изменено; повторите с --apply
 
 | 文档 | 内容 |
 |------|-------|
-| [docs/PLAN.md](docs/PLAN.md) | 计划与逐项拆解:收支恒等式、记账规则(§2a)、namespaces ≠ cgroup(§2b)、盲区(§2c)、cgroup 树(§2e)、经 `/proc`「进入」namespace(§2f)、清理机制(§4)、升级阶梯 |
+| [docs/PLAN.md](docs/PLAN.md) | 计划与逐项拆解:收支恒等式、记账规则(§2a)、namespaces ≠ cgroup(§2b)、盲区(§2c)、cgroup 行的顺序与折叠(§2e)、经 `/proc`「进入」namespace(§2f)、清理机制(§4)、升级阶梯 |
 | [research/upstream-analysis.md](research/upstream-analysis.md) | 真机上的数值递归,以及内核文档对账本提出的要求 |
 | [research/kernel/](research/kernel/) | 一手材料:`meminfo.c`、`cgroup-v2`(内存)、`tmpfs.rst`、`psi.rst`、`zswap.rst`、root-vs-sandbox 分析 |
 | [po/README.md](po/README.md) | 如何补翻译,以及目录文件的测试在守什么 |
@@ -167,7 +170,7 @@ dry-run: ничего не изменено; повторите с --apply
 CARGO_TARGET_DIR=/tmp/linux-ram-tool-target nix develop --command cargo test
 ```
 
-**237 个测试,不需要 root、不需要网络也是绿的**(lib 230 个 + 二进制 7 个)——从带
+**239 个测试,不需要 root、不需要网络也是绿的**(lib 232 个 + 二进制 7 个)——从带
 ` (deleted)` 后缀的 `/proc/<pid>/cgroup` 解析与树形折叠,到从翻译目录自己的文件头里
 取出的复数公式。门禁还包括 `cargo clippy --all-targets -- -D warnings` 与
 `cargo fmt --check`。活的 TUI 另外验:二进制在**自己的** tmux socket 里跑真实的
