@@ -126,6 +126,9 @@ msgstr "yes"
 msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел"
 msgstr "tree: “·” is a level, ▸ is collapsed; anon/file/shmem are hierarchical, “own” is this node only"
 
+msgid "держит"
+msgstr "held"
+
 msgid "доля used"
 msgstr "share of used"
 

@@ -153,6 +153,10 @@ msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/�
 msgstr ""
 
 #: src/view.rs
+msgid "держит"
+msgstr ""
+
+#: src/view.rs
 msgid "доля used"
 msgstr ""
 

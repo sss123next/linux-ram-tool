@@ -320,10 +320,20 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
     g
 }
 
-/// Процессы: PSS как основная метрика (RSS суммирует общие страницы и врёт).
+/// Процессы: ключ порядка — «держит», то есть PSS + swap: сколько процесс реально
+/// удерживает и отдаст вместе с собой. Остальные метрики показаны рядом, чтобы было
+/// видно, из чего сложна доля: RSS суммирует общие страницы и врёт.
 pub fn process_grid(s: &Snapshot, limit: usize) -> Grid {
     let procs = ranked_processes(s);
-    let mut g = Grid::new(&["pid", t!("процесс"), "PSS", "USS", "RSS", "swap"]);
+    let mut g = Grid::new(&[
+        "pid",
+        t!("процесс"),
+        t!("держит"),
+        "PSS",
+        "USS",
+        "RSS",
+        "swap",
+    ]);
     for p in procs.iter().take(limit) {
         let tone = if p.unreadable_reason.is_some() {
             Tone::Blind
@@ -334,6 +344,7 @@ pub fn process_grid(s: &Snapshot, limit: usize) -> Grid {
             vec![
                 p.pid.to_string(),
                 p.name.clone(),
+                hum_u(p.held_kb().unwrap_or(0)),
                 hum_u(p.pss_kb),
                 hum_u(p.uss_kb),
                 hum_u(p.rss_kb),
@@ -344,12 +355,17 @@ pub fn process_grid(s: &Snapshot, limit: usize) -> Grid {
     }
     let hidden = procs.len().saturating_sub(limit);
     if hidden > 0 {
-        let rest: u64 = procs.iter().skip(limit).map(|p| p.pss_kb).sum();
+        let rest: u64 = procs
+            .iter()
+            .skip(limit)
+            .map(|p| p.held_kb().unwrap_or(0))
+            .sum();
         g.push(
             vec![
                 format!("…ещё {hidden}"),
                 String::new(),
                 hum_u(rest),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -367,6 +383,7 @@ pub fn process_grid(s: &Snapshot, limit: usize) -> Grid {
         g.push(
             vec![
                 format!("не читаемо: {unreadable} (rootless?)"),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -896,7 +913,8 @@ pub fn process_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
         ),
         Toned::new(
             format!(
-                "PSS {} · USS {} · RSS {} · swap {}",
+                "держит {} · PSS {} · USS {} · RSS {} · swap {}",
+                hum_u(p.held_kb().unwrap_or(0)),
                 hum_u(p.pss_kb),
                 hum_u(p.uss_kb),
                 hum_u(p.rss_kb),
@@ -2097,10 +2115,25 @@ pub fn cap_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
     ]
 }
 
-/// Процессы, отсортированные по PSS — общий порядок для сетки, drill-down и целей.
+/// Процессы по убыванию реально удерживаемого (PSS + swap, см. `ProcMem::held_kb`) —
+/// общий порядок для сетки, drill-down и целей; расходиться они не имеют права, иначе
+/// `i` и удар назовут не тот pid. Ничего не держит — в список не попадает; нечем
+/// измерить — уходит в названный хвост. Оба исхода видно на экране.
 pub fn ranked_processes(s: &Snapshot) -> Vec<&crate::ledger::processes::ProcMem> {
-    let mut v: Vec<_> = s.owners.processes.iter().filter(|p| p.pss_kb > 0).collect();
-    v.sort_by_key(|p| std::cmp::Reverse(p.pss_kb));
+    let mut v: Vec<_> = s
+        .owners
+        .processes
+        .iter()
+        .filter(|p| p.held_kb().unwrap_or(0) > 0)
+        .collect();
+    v.sort_by(|a, b| {
+        a.held_kb()
+            .unwrap_or(0)
+            .cmp(&b.held_kb().unwrap_or(0))
+            .reverse()
+            .then_with(|| b.pss_kb.cmp(&a.pss_kb))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
     v
 }
 
@@ -2555,11 +2588,17 @@ mod tests {
                 n / 1024.0
             }
         };
-        let pss: Vec<f64> = g.rows.iter().take(10).map(|r| mib(r.get(2))).collect();
+        let held: Vec<f64> = g.rows.iter().take(10).map(|r| mib(r.get(2))).collect();
         assert!(
-            pss.windows(2).all(|w| w[0] >= w[1]),
-            "сортировка по PSS обязана быть по убыванию: {pss:?}"
+            held.windows(2).all(|w| w[0] >= w[1]),
+            "сортировка по «держит» обязана быть по убыванию: {held:?}"
         );
+        for r in g.rows.iter().take(10) {
+            assert!(
+                mib(r.get(2)) >= mib(r.get(3)),
+                "«держит» обязана покрывать PSS той же строки: {r:?}"
+            );
+        }
         assert!(
             g.rows.iter().any(|r| r.get(0).starts_with("…ещё")),
             "скрытая масса не должна исчезать"
@@ -2567,6 +2606,67 @@ mod tests {
         assert!(
             g.rows.iter().any(|r| r.get(0).contains("не читаемо")),
             "rootless-деградация обязана быть видна"
+        );
+    }
+
+    #[test]
+    fn test_processes_ranked_by_real_footprint_not_pss_alone() {
+        const MIB: u64 = 1024;
+        // Подкачанное процесс держит не хуже лежащего в RAM: 1 MiB в RAM плюс
+        // 400 MiB в swap обязаны поставить процесс выше того, у кого 59 MiB в RAM
+        // и ничего в swap. По одному PSS он был бы в середине списка.
+        let mut s = fx();
+        let light = s
+            .owners
+            .processes
+            .iter()
+            .position(|p| p.pss_kb == MIB && p.unreadable_reason.is_none())
+            .expect("в фикстуре есть процесс с 1 MiB");
+        s.owners.processes[light].swap_kb = 400 * MIB;
+        let want = s.owners.processes[light].pid;
+        let ranked = ranked_processes(&s);
+        assert_eq!(
+            ranked[0].pid,
+            want,
+            "swap обязан влиять на порядок: {:?}",
+            ranked
+                .iter()
+                .take(3)
+                .map(|p| (p.pid, p.pss_kb, p.swap_kb))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            ranked
+                .windows(2)
+                .all(|w| w[0].held_kb().unwrap_or(0) >= w[1].held_kb().unwrap_or(0)),
+            "порядок обязан быть по убыванию удерживаемого"
+        );
+
+        // Нечитаемому нечем измерить: встать на ноль он не имеет права — иначе
+        // чужой гигабайт выглядел бы самым лёгким рядом. Такой процесс не участвует
+        // в порядке, а назван отдельным рядом с причиной.
+        let dark = s
+            .owners
+            .processes
+            .iter()
+            .position(|p| p.unreadable_reason.is_some())
+            .expect("в фикстуре есть нечитаемый процесс");
+        let blind = s.owners.processes[dark].pid;
+        s.owners.processes[dark].swap_kb = 9 * 1024 * MIB;
+        assert_eq!(
+            s.owners.processes[dark].held_kb(),
+            None,
+            "нет измерения — нет числа"
+        );
+        let ranked = ranked_processes(&s);
+        assert!(
+            ranked.iter().all(|p| p.pid != blind),
+            "нечитаемый процесс нельзя сортировать как ноль"
+        );
+        let g = process_grid(&s, 10);
+        assert!(
+            g.rows.iter().any(|r| r.get(0).contains("не читаемо:")),
+            "нечитаемые обязаны быть названы словами, а не рядом нулей"
         );
     }
 

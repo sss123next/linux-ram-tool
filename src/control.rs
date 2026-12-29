@@ -2042,6 +2042,40 @@ ffffffffff600000-ffffffffff601000 r-xp 00000000 00:00 0 [vsyscall]
         ));
     }
 
+    /// Ключ порядка — «держит» (PSS + swap), и цели обязаны идти за ним: ряд,
+    /// поднятый подкачанной памятью, — ровно тот ряд, по которому прилетит `i`.
+    /// Разъедутся — ударится не по выделенной строке, и молча.
+    #[test]
+    fn test_target_follows_the_row_lifted_by_swap() {
+        const MIB: u64 = 1024;
+        let mut snap = snapshot();
+        let light = snap
+            .owners
+            .processes
+            .iter()
+            .position(|p| p.pss_kb == MIB && p.unreadable_reason.is_none())
+            .expect("в фикстуре есть процесс с 1 MiB");
+        snap.owners.processes[light].swap_kb = 400 * MIB;
+        let want = snap.owners.processes[light].pid;
+        let g = view::process_grid(&snap, 300);
+        let row = g
+            .rows
+            .iter()
+            .position(|r| r.get(0) == want.to_string())
+            .expect("ряд с процессом виден в сетке");
+        assert_eq!(row, 0, "поднятый swap процесс обязан идти первым и в гриде");
+        assert!(matches!(
+            target_for(&snap, Plane::Processes, row, &view::Tree::default()),
+            Some(Action::Kill { pid }) if pid == want
+        ));
+        match stop_toggle(&snap, row) {
+            Some(Action::Stop { pid }) | Some(Action::Resume { pid }) => {
+                assert_eq!(pid, want, "мягкая цель обязана быть по ряду курсора")
+            }
+            other => panic!("у ряда 0 обязана быть цель: {other:?}"),
+        }
+    }
+
     #[test]
     fn test_pending_prompt_names_mode() {
         let p = Pending::Staged(Action::Kill { pid: 42 });
