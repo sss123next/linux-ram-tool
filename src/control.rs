@@ -268,15 +268,11 @@ impl Action {
             // гадать по euid здесь нечего — отказ обязан быть услышан, а не придуман
             // заранее.
             Action::Enter { .. } => Ok(()),
-            Action::RemoveTmpfsFile { at, .. } | Action::RemoveTmpfsTree { at, .. } => {
-                match at.carrier() {
-                    // Чужой mount namespace без root не открыть, а права на сам
-                    // файл ядро проверит само: выдумывать отказ по euid здесь —
-                    // значит отказать законному unlink своего же файла.
-                    Some(_) if !av.euid_root => Err("чужие namespace требуют root".into()),
-                    _ => Ok(()),
-                }
-            }
+            // Права на чтение `/proc/<pid>/root` и unlink внутри чужого mount
+            // namespace ядро проверит само: выдумывать отказ по euid здесь —
+            // значит отказать законному unlink своего же файла. `guard` + `check_identity`
+            // в validate() достаточно, чтобы не ударить по переиспользованному pid.
+            Action::RemoveTmpfsFile { .. } | Action::RemoveTmpfsTree { .. } => Ok(()),
             Action::RemoveShm { .. } => {
                 if av.euid_root {
                     Ok(())
