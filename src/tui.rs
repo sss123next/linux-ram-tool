@@ -2387,6 +2387,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     if !c_in_steps {
         push(&mut spans, &mut x, "· c ".to_owned(), None, muted);
     }
+    push(&mut spans, &mut x, "· d ".to_owned(), None, muted);
     push(
         &mut spans,
         &mut x,
