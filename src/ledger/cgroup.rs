@@ -70,6 +70,14 @@ pub struct CgroupMem {
     /// Сумма детей превысила `current` родителя: гонка сканирования либо не-
     /// иерархическая семантика счётчика. Показывать как «не сошлось», а не как ноль.
     pub own_mismatch: bool,
+    /// Заморожен ли узел: `cgroup.freeze` == 1. `None` — файла нет, то есть freeze
+    /// **не делегирован** нам, а не «разморожен» (cgroup-v2.rst: файл есть только
+    /// когда контроллер включён у родителей).
+    pub frozen: Option<bool>,
+    /// Родитель **есть** в прочитанном дереве. Если его нет — это верхний видимый
+    /// уровень (делегированный корень), и прятать его нельзя: `memory.current`
+    /// невидимого родителя содержит нас целиком.
+    pub parent_exists: bool,
     /// Участники из `cgroup.procs`, **видимые в нашем pid namespace**. Единственное
     /// доказательство, что процесс сидит именно здесь: путь из `/proc/PID/cgroup`
     /// нарисован от корня cgroup namespace и может вести куда угодно (см. [`blind_spots`]).
@@ -192,9 +200,18 @@ fn from_stat(
         slab_kb: kb("slab_reclaimable") + kb("slab_unreclaimable"),
         own_kb: 0,
         own_mismatch: false,
+        frozen: freeze_state(dir),
+        parent_exists: false,
         procs,
         hidden_procs,
     }
+}
+
+/// `cgroup.freeze`: 1 = заморожен. Отсутствие файла — «freeze нам не делегирован»,
+/// что отличается от «разморожен»: первая формулировка объясняет, почему `f` не сработает.
+pub fn freeze_state(dir: &Path) -> Option<bool> {
+    let v = read_u64(&dir.join("cgroup.freeze"))?;
+    Some(v == 1)
 }
 
 /// Уровень вложенности пути от точки монтирования.
@@ -262,7 +279,16 @@ pub fn collect() -> Vec<CgroupMem> {
     walk(Path::new(MOUNT), &mut out);
     out.sort_by(|a, b| a.path.cmp(&b.path));
     attach_ownership(&mut out);
+    attach_parents(&mut out);
     out
+}
+
+/// Есть ли у узла родитель в прочитанном дереве — определяет, можно ли его свернуть.
+fn attach_parents(tree: &mut [CgroupMem]) {
+    let paths: std::collections::BTreeSet<String> = tree.iter().map(|n| n.path.clone()).collect();
+    for n in tree.iter_mut() {
+        n.parent_exists = parent_path(&n.path).is_some_and(|p| paths.contains(p));
+    }
 }
 
 /// Путь cgroup из `/proc/PID/cgroup`, разобранный честно.

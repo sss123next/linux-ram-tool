@@ -386,9 +386,11 @@ pub fn process_grid(s: &Snapshot, limit: usize) -> Grid {
 /// Ни один cgroup и ни одна слепая зона не сворачиваются в «…ещё N»: `sel` обязан
 /// указывать ровно на тот ряд, который подсвечен, иначе `i` и удар назовут объект,
 /// которого на экране нет. Прокрутка для этого и существует.
-pub fn cgroup_grid(s: &Snapshot) -> Grid {
-    let cs = plane_cgroups(s);
+pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
+    let cs = plane_cgroups(s, tree);
     // Колонки: «своё» — то, что cgroup держит сам, «поддерево» — memory.current.
+    // Состояние рисуется знаками внутри метки, а не отдельной колонкой: восьмая
+    // колонка съедает ширину у пути, а путь — единственное, что здесь нельзя обрезать.
     let mut g = Grid::new(&[
         "cgroup",
         "своё",
@@ -421,9 +423,39 @@ pub fn cgroup_grid(s: &Snapshot) -> Grid {
         } else {
             ("?".into(), "?".into())
         };
+        // Знаки, а не только тон: цвет — украшение, и в монохроме смысл обязан
+        // оставаться прочитываемым.
+        let mut marks = String::new();
+        if c.frozen == Some(true) {
+            marks.push_str(" ❄");
+        }
+        if c.own_mismatch {
+            marks.push_str(" ≠");
+        }
+        if c.hidden_procs > 0 {
+            marks.push_str(&format!(" …{}", c.hidden_procs));
+        }
+        let name = c.path.replace(cgroup::MOUNT, "");
+        let label = if tree.flat {
+            name
+        } else {
+            // Отступ = настоящий уровень из `depth`, а не догадка по количеству
+            // слэшей: путь мог прийти из чужого cgroup namespace.
+            format!(
+                "{}{}{}",
+                "·".repeat(c.depth.saturating_sub(1)),
+                if tree.folded.contains(c.path.as_str()) {
+                    "▸ "
+                } else {
+                    ""
+                },
+                name
+            )
+        };
+        let label = format!("{label}{marks}");
         g.push(
             vec![
-                c.path.replace(cgroup::MOUNT, ""),
+                label,
                 own,
                 current,
                 hum_u(c.anon_kb),
@@ -433,16 +465,42 @@ pub fn cgroup_grid(s: &Snapshot) -> Grid {
             ],
             tone,
         );
+        // Свёрнутая ветка обязана остаться видимой суммой: иначе «свернул — и память
+        // пропала», а это ровно тот грех, из-за которого free бесполезен.
+        if !tree.flat && tree.folded.contains(c.path.as_str()) {
+            let (n, away) = folded_away(s, &c.path);
+            if n > 0 {
+                g.push(
+                    vec![
+                        format!("⋮ свёрнуто {n} — их «своё» здесь, память не исчезла"),
+                        hum_u(away),
+                        "не видно".into(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ],
+                    Tone::Muted,
+                );
+            }
+        }
     }
     // Суммируем только аддитивную колонку: «поддерево» через уровень посчитало бы
-    // одну память столько раз, сколько предков у неё в пути.
-    let own_total: u64 = cs.iter().map(|c| c.own_kb).sum();
-    let mismatch = cs.iter().filter(|c| c.own_mismatch).count();
-    let hidden_procs: usize = cs.iter().map(|c| c.hidden_procs).sum();
+    // одну память столько раз, сколько предков у неё в пути. И по ВСЕМ рядам, а не
+    // по видимым: свёрнутые ветки не имеют права исчезнуть из итога.
+    let all: Vec<&cgroup::CgroupMem> = s.owners.cgroups.iter().filter(|c| c.depth > 0).collect();
+    let own_total: u64 = all.iter().map(|c| c.own_kb).sum();
+    let folded_rows = all.len() - cs.len();
+    let mismatch = all.iter().filter(|c| c.own_mismatch).count();
+    let hidden_procs: usize = all.iter().map(|c| c.hidden_procs).sum();
     let mut total = vec![
         "ИТОГО «своё» (аддитивно)".into(),
         hum_u(own_total),
-        format!("{} cgroup", cs.len()),
+        if folded_rows > 0 {
+            format!("{} + {} свёрнуто", cs.len(), folded_rows)
+        } else {
+            format!("{} cgroup", cs.len())
+        },
     ];
     total.extend(empty());
     g.push(total, Tone::Header);
@@ -483,7 +541,7 @@ pub fn cgroup_grid(s: &Snapshot) -> Grid {
         g.push(row, Tone::Blind);
     }
     // «?» без причины глаз читает как ноль, поэтому каждую причину — своей строкой.
-    let no_mem: Vec<&cgroup::CgroupMem> = cs.iter().copied().filter(|c| !c.has_current).collect();
+    let no_mem: Vec<&cgroup::CgroupMem> = all.iter().copied().filter(|c| !c.has_current).collect();
     if !no_mem.is_empty() {
         let mut reasons: Vec<(&'static str, usize)> = Vec::new();
         for c in &no_mem {
@@ -507,7 +565,11 @@ pub fn cgroup_grid(s: &Snapshot) -> Grid {
         }
     }
     let mut scope = vec![
-        "anon/файлы/shmem — иерархически, вместе с поддеревом; «своё» — только узел".into(),
+        if tree.flat {
+            "плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет".into()
+        } else {
+            "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел".into()
+        },
         String::new(),
         String::new(),
     ];
@@ -877,8 +939,8 @@ pub fn process_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
     out
 }
 
-pub fn cgroup_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
-    let cs = plane_cgroups(s);
+pub fn cgroup_detail(s: &Snapshot, sel: usize, tree: &Tree) -> Vec<Toned> {
+    let cs = plane_cgroups(s, tree);
     let Some(c) = cs.get(sel) else {
         // За рядами дерева — слепые зоны: ряд за рядом, чтобы адресат был назван.
         if s.blind_spots.is_empty() {
@@ -977,6 +1039,79 @@ pub fn cgroup_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
             ),
             Tone::Warn,
         ));
+    }
+    // Дерево в деталях. Свёрнутые дети иначе перестали бы быть видимыми вообще, а
+    // «родителя нет в прочитанном дереве» — отдельное утверждение про наш горизонт,
+    // не «ноль» и не «сирота».
+    if !tree.flat {
+        match cgroup::parent_path(&c.path) {
+            Some(p) if !c.parent_exists => out.push(Toned::new(
+                format!(
+                    "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок",
+                    p.replace(cgroup::MOUNT, "")
+                ),
+                Tone::Muted,
+            )),
+            Some(p) => out.push(Toned::new(
+                format!("родитель: {}", p.replace(cgroup::MOUNT, "")),
+                Tone::Muted,
+            )),
+            None => {}
+        }
+        let pre = format!("{}/", c.path);
+        let kids: Vec<&cgroup::CgroupMem> = s
+            .owners
+            .cgroups
+            .iter()
+            .filter(|k| k.depth == c.depth + 1 && k.path.starts_with(&pre))
+            .collect();
+        let folded = tree.folded.contains(c.path.as_str());
+        if kids.is_empty() {
+            out.push(Toned::new("детей нет — это лист".to_string(), Tone::Muted));
+        } else {
+            let (away_n, away_own) = folded_away(s, &c.path);
+            let hidden = if folded {
+                format!(
+                    " · узел свёрнут: скрыто {away_n} рядов, их «своё» {}",
+                    hum_u(away_own)
+                )
+            } else {
+                String::new()
+            };
+            out.push(Toned::new(
+                format!("детей {}{hidden}", kids.len()),
+                if folded { Tone::Warn } else { Tone::Muted },
+            ));
+            for k in kids.iter().take(10) {
+                let (own, cur) = if k.has_current {
+                    (hum_u(k.own_kb), hum_u(k.current_kb))
+                } else {
+                    ("?".into(), "?".into())
+                };
+                let frost = if k.frozen == Some(true) {
+                    " · ❄"
+                } else {
+                    ""
+                };
+                out.push(Toned::new(
+                    format!(
+                        "  · {} — своё {own} · поддерево {cur}{frost}",
+                        k.path.replace(cgroup::MOUNT, "")
+                    ),
+                    if k.has_current {
+                        Tone::Text
+                    } else {
+                        Tone::Blind
+                    },
+                ));
+            }
+            if kids.len() > 10 {
+                out.push(Toned::new(
+                    format!("  · …ещё {}", kids.len() - 10),
+                    Tone::Muted,
+                ));
+            }
+        }
     }
     out
 }
@@ -1261,11 +1396,90 @@ pub fn ranked_processes(s: &Snapshot) -> Vec<&crate::ledger::processes::ProcMem>
     v
 }
 
-/// Ряды плоскости cgroup: порядок дерева (родитель раньше ребёнка), а не по размеру.
-/// Тот же порядок в сетке, drill-down и целях. Корень без `memory.current` — не ряд:
-/// его память равна сумме детей и показала бы каждую байту дважды.
-pub fn plane_cgroups(s: &Snapshot) -> Vec<&crate::ledger::cgroup::CgroupMem> {
-    s.owners.cgroups.iter().filter(|c| c.depth > 0).collect()
+/// Как показывать cgroup-плоскость. Живёт в `App` и передаётся всем, кто переводит
+/// номер ряда в адресат: разойдутся порядок грида и порядок целей — «c» ударит не по
+/// тому cgroup, и молча.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tree {
+    /// `false` — дерево: отступ по глубине, родитель раньше ребёнка, свёрнутые ветки
+    /// скрыты. `true` — плоский список, отсортированный по занимаемой памяти.
+    pub flat: bool,
+    /// Полные пути свёрнутых узлов (как в `CgroupMem.path`).
+    pub folded: std::collections::BTreeSet<String>,
+}
+
+impl Tree {
+    /// Свернуть/развернуть узел. Возвращает `true`, если состояние изменилось.
+    /// Сворачивать нечего, когда родителя нет в прочитанном дереве: выше нашего
+    /// cgroup namespace, и `memory.current` невидимого предка содержит нас целиком.
+    pub fn toggle(&mut self, path: &str, foldable: bool) -> bool {
+        if !foldable {
+            return false;
+        }
+        if !self.folded.remove(path) {
+            self.folded.insert(path.to_string());
+        }
+        true
+    }
+}
+
+/// Ряды плоскости cgroup: без корня — его память равна сумме детей и второе
+/// «максимум» только маскировало бы настоящего владельца.
+///
+/// В дереве порядок — обход (родитель раньше детей), а отступ рисует `depth`. В
+/// плоском режиме иерархии нет и порядок «как в обходе» не значит ничего: ряды встают
+/// по убыванию занимаемой памяти.
+pub fn plane_cgroups<'a>(s: &'a Snapshot, tree: &Tree) -> Vec<&'a cgroup::CgroupMem> {
+    let mut rows: Vec<&'a cgroup::CgroupMem> =
+        s.owners.cgroups.iter().filter(|c| c.depth > 0).collect();
+    if tree.flat {
+        rows.sort_by(|a, b| {
+            b.current_kb
+                .cmp(&a.current_kb)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        return rows;
+    }
+    if !tree.folded.is_empty() {
+        rows.retain(|c| !hidden_by(&tree.folded, &c.path));
+    }
+    rows
+}
+
+/// Скрыт ли узел за свёрнутой веткой. Совпадение обязательно по границе имени:
+/// свёрнутый `/a/b` прячет `/a/b/c`, но не `/a/bc`.
+fn hidden_by(folded: &std::collections::BTreeSet<String>, path: &str) -> bool {
+    folded.iter().any(|f| {
+        path.strip_prefix(f.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Что проглотило сворачивание: сколько рядов и сколько «своего». `own_kb` аддитивен
+/// (в отличие от `current`), поэтому сумма честная — и показать её обязаны, иначе
+/// свёрнутая ветка выглядит исчезнувшей.
+fn folded_away(s: &Snapshot, path: &str) -> (usize, u64) {
+    let pre = format!("{path}/");
+    let mut n = 0usize;
+    let mut own = 0u64;
+    for c in s.owners.cgroups.iter() {
+        if c.depth > 0 && c.path.starts_with(&pre) {
+            n += 1;
+            own = own.saturating_add(c.own_kb);
+        }
+    }
+    (n, own)
+}
+
+/// Есть ли у узла дети в прочитанном дереве — единственный честный гейт для
+/// сворачивания. `parent_exists` для этого не годится: он про предка, а сворачивать
+/// лист — значит выдать «свёрнуто» там, где с глаз не ушло ничего.
+pub fn has_children(s: &Snapshot, path: &str) -> bool {
+    let pre = format!("{path}/");
+    s.owners
+        .cgroups
+        .iter()
+        .any(|c| c.depth > 0 && c.path.starts_with(&pre))
 }
 
 /// tmpfs по убыванию занятого — порядок для сетки, drill-down и целей.
@@ -1423,6 +1637,8 @@ pub(crate) mod fixture {
                         slab_kb: 0,
                         own_kb: 0,
                         own_mismatch: false,
+                        frozen: None,
+                        parent_exists: false,
                         procs: vec![1],
                         hidden_procs: 0,
                     },
@@ -1438,6 +1654,8 @@ pub(crate) mod fixture {
                         slab_kb: 0,
                         own_kb: 88 * MIB,
                         own_mismatch: false,
+                        frozen: Some(true),
+                        parent_exists: true,
                         procs: Vec::new(),
                         hidden_procs: 0,
                     },
@@ -1453,6 +1671,8 @@ pub(crate) mod fixture {
                         slab_kb: 0,
                         own_kb: 512 * MIB,
                         own_mismatch: false,
+                        frozen: Some(false),
+                        parent_exists: true,
                         procs: vec![1, 2, 3],
                         hidden_procs: hidden,
                     },
@@ -1471,6 +1691,8 @@ pub(crate) mod fixture {
                         slab_kb: 0,
                         own_kb: 0,
                         own_mismatch: false,
+                        frozen: None,
+                        parent_exists: true,
                         procs: vec![4],
                         hidden_procs: 0,
                     },
@@ -1593,11 +1815,13 @@ mod tests {
 
     #[test]
     fn test_cgroup_grid_strips_prefix_and_shows_shmem() {
-        let g = cgroup_grid(&fx());
+        let g = cgroup_grid(&fx(), &Tree::default());
         let row = g
             .rows
             .iter()
-            .find(|r| r.get(0) == "/user.slice/container")
+            // Глубина 2 → ровно один уровень отступа: дерево рисуется по `depth`,
+            // а не по количеству слэшей в пути из чужого cgroup namespace.
+            .find(|r| r.get(0).starts_with("·/user.slice/container"))
             .expect("ряд контейнера");
         assert_eq!(row.get(5), "12.0 MiB", "shmem контейнера — часть current");
         // Корень иерархии без memory.current — не ряд: его память равна сумме детей
@@ -1622,7 +1846,7 @@ mod tests {
     /// `memory.current` обязана быть строка с причиной.
     #[test]
     fn test_cgroup_grid_explains_missing_memory_interface() {
-        let g = cgroup_grid(&fx());
+        let g = cgroup_grid(&fx(), &Tree::default());
         let row = g
             .rows
             .iter()
@@ -1638,7 +1862,7 @@ mod tests {
             note.get(0).contains("иерархически"),
             "иерархические колонки обязаны быть подписаны: {note:?}"
         );
-        let d = cgroup_detail(&fx(), 2);
+        let d = cgroup_detail(&fx(), 2, &Tree::default());
         let text: String = d
             .iter()
             .map(|t| t.text.clone())
@@ -1698,7 +1922,7 @@ mod tests {
     /// а его память — помечена как неизмеримая, а не как ноль.
     #[test]
     fn test_cgroup_grid_shows_blind_spot_as_unmeasurable() {
-        let g = cgroup_grid(&fx());
+        let g = cgroup_grid(&fx(), &Tree::default());
         let row = g
             .rows
             .iter()
@@ -1797,7 +2021,11 @@ mod tests {
     #[test]
     fn test_cgroup_detail_on_blind_row_names_the_address() {
         // Ряды слепых зон идут сразу за деревом: первый из них — `cs.len()`.
-        let d = cgroup_detail(&fx(), plane_cgroups(&fx()).len());
+        let d = cgroup_detail(
+            &fx(),
+            plane_cgroups(&fx(), &Tree::default()).len(),
+            &Tree::default(),
+        );
         let text = Toned::texts(&d).join("\n");
         assert!(text.contains("/../ts-42-7"), "{text}");
         assert!(
@@ -1970,5 +2198,98 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g.tones(), vec![Tone::Text]);
         assert_eq!(g.rows[0].get(1), "2");
+    }
+
+    /// Порядок рядов — единый источник истины для сетки, drill-down и целей. В дереве
+    /// предок обязан идти раньше потомка; в плоском режиме ряды встают по памяти,
+    /// потому что без иерархии порядок обхода не значит ничего.
+    #[test]
+    fn test_cgroup_order_is_tree_by_default_and_by_memory_when_flat() {
+        let s = fx();
+        let rows = plane_cgroups(&s, &Tree::default());
+        let paths: Vec<&str> = rows.iter().map(|c| c.path.as_str()).collect();
+        let pos = |p: &str| paths.iter().position(|x| *x == p).expect("ряд должен быть");
+        assert!(
+            pos("/sys/fs/cgroup/user.slice") < pos("/sys/fs/cgroup/user.slice/container"),
+            "родитель раньше ребёнка: {paths:?}"
+        );
+        assert!(
+            pos("/sys/fs/cgroup/user.slice/container")
+                < pos("/sys/fs/cgroup/user.slice/container/unpriv"),
+            "дерево обходится сверху вниз: {paths:?}"
+        );
+        let flat = plane_cgroups(
+            &s,
+            &Tree {
+                flat: true,
+                folded: Default::default(),
+            },
+        );
+        let cur: Vec<u64> = flat.iter().map(|c| c.current_kb).collect();
+        assert!(cur.windows(2).all(|w| w[0] >= w[1]), "{cur:?}");
+        assert_eq!(cur[0], 600 * 1024, "первым — самый тяжёлый узел");
+        assert!(
+            !flat.iter().any(|c| c.depth == 0),
+            "корень не становится рядом ни в одном режиме"
+        );
+    }
+
+    /// Сворачивание убирает ряды с экрана и не имеет права убрать ни байта из учёта:
+    /// спрятанное «своё» показывается отдельной строкой, а аддитивный итог не
+    /// меняется. Граница имени тоже обязательна: `/a/b` не прячет `/a/bc`.
+    #[test]
+    fn test_folding_hides_rows_but_never_memory() {
+        let s = fx();
+        let total_of = |g: &Grid| {
+            g.rows
+                .iter()
+                .find(|r| r.get(0).starts_with("ИТОГО"))
+                .map(|r| r.get(1).to_string())
+        };
+        let before = total_of(&cgroup_grid(&s, &Tree::default())).expect("итог");
+        let mut tree = Tree::default();
+        let parent = "/sys/fs/cgroup/user.slice";
+        assert!(
+            tree.toggle(parent, true),
+            "у узла есть родитель — сворачиваем"
+        );
+        let visible: Vec<&str> = plane_cgroups(&s, &tree)
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(visible, vec![parent], "всё поддерево скрыто: {visible:?}");
+        let g = cgroup_grid(&s, &tree);
+        assert_eq!(
+            total_of(&g).as_deref(),
+            Some(before.as_str()),
+            "итог не зависит от того, что свёрнуто"
+        );
+        let note = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).starts_with("⋮"))
+            .expect("строка спрятанного");
+        assert_eq!(
+            note.get(1),
+            "512.0 MiB",
+            "сколько «своего» ушло с глаз: {}",
+            note.get(1)
+        );
+        let mut edge = std::collections::BTreeSet::new();
+        edge.insert("/a/b".to_string());
+        assert!(hidden_by(&edge, "/a/b/c"), "ребёнок спрятан");
+        assert!(
+            !hidden_by(&edge, "/a/bc"),
+            "сосед с таким же префиксом имени — нет"
+        );
+        assert!(!hidden_by(&edge, "/a/b"), "сам узел остаётся видимым");
+        // Сворачивать нечего, когда родителя нет в прочитанном дереве: выше наш
+        // горизонт, и память считает невидимый предок.
+        let mut top = Tree::default();
+        assert!(
+            !top.toggle("/a", false),
+            "нет родителя — нет и сворачивания"
+        );
+        assert!(top.folded.is_empty());
     }
 }

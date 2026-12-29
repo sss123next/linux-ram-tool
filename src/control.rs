@@ -287,7 +287,7 @@ impl std::fmt::Display for Denied {
 
 /// Цель действия для выделенной строки — минимальная подходящая ступень.
 /// Если процесс держит удалённый файл, сначала пробуем освободить файл, а не убивать.
-pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize) -> Option<Action> {
+pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize, tree: &view::Tree) -> Option<Action> {
     match plane {
         Plane::Balance | Plane::Caps => None,
         // Namespace — не объект удара: у него нет ни pid, ни cgroup-файла. Чистят
@@ -304,7 +304,7 @@ pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize) -> Option<Action> {
             })
         }
         Plane::Cgroup => {
-            let ranked = view::plane_cgroups(snap);
+            let ranked = view::plane_cgroups(snap, tree);
             let c = ranked.into_iter().nth(sel)?;
             Some(Action::KillCgroup {
                 path: c.path.clone(),
@@ -360,8 +360,12 @@ pub fn pageout_target(snap: &Snapshot, sel: usize) -> Option<Action> {
 }
 
 /// `f` — заморозка cgroup. Если он уже заморожен (сделано не нами), цель — разморозить.
-pub fn freeze_toggle(snap: &Snapshot, sel: usize) -> Option<Action> {
-    let path = view::plane_cgroups(snap).into_iter().nth(sel)?.path.clone();
+pub fn freeze_toggle(snap: &Snapshot, sel: usize, tree: &view::Tree) -> Option<Action> {
+    let path = view::plane_cgroups(snap, tree)
+        .into_iter()
+        .nth(sel)?
+        .path
+        .clone();
     Some(if cgroup_frozen(&path) == Some(true) {
         Action::ThawCgroup { path }
     } else {
@@ -372,8 +376,8 @@ pub fn freeze_toggle(snap: &Snapshot, sel: usize) -> Option<Action> {
 /// `h` — потолок роста: `memory.high` = текущий `memory.current`. Магия числа здесь
 /// отсутствует: лимит «столько, сколько занято сейчас» означает «расти запрещено»,
 /// и он не вызывает OOM, в отличие от `memory.max`.
-pub fn cap_target(snap: &Snapshot, sel: usize) -> Option<Action> {
-    let c = view::plane_cgroups(snap).into_iter().nth(sel)?;
+pub fn cap_target(snap: &Snapshot, sel: usize, tree: &view::Tree) -> Option<Action> {
+    let c = view::plane_cgroups(snap, tree).into_iter().nth(sel)?;
     Some(Action::CapMemoryHigh {
         path: c.path.clone(),
         kb: Some(c.current_kb),
@@ -381,8 +385,8 @@ pub fn cap_target(snap: &Snapshot, sel: usize) -> Option<Action> {
 }
 
 /// `x` — попросить ядро вернуть четверть текущего потребления cgroup.
-pub fn reclaim_target(snap: &Snapshot, sel: usize) -> Option<Action> {
-    let c = view::plane_cgroups(snap).into_iter().nth(sel)?;
+pub fn reclaim_target(snap: &Snapshot, sel: usize, tree: &view::Tree) -> Option<Action> {
+    let c = view::plane_cgroups(snap, tree).into_iter().nth(sel)?;
     Some(Action::Reclaim {
         path: c.path.clone(),
         kb: (c.current_kb / 4).max(1),
@@ -1733,10 +1737,10 @@ mod tests {
             Some(Action::Stop { pid: ranked[0].pid })
         );
         assert!(stop_toggle(&snap, ranked.len()).is_none());
-        let cg = view::plane_cgroups(&snap);
+        let cg = view::plane_cgroups(&snap, &view::Tree::default());
         let path = cg[0].path.clone();
         assert_eq!(
-            cap_target(&snap, 0),
+            cap_target(&snap, 0, &view::Tree::default()),
             Some(Action::CapMemoryHigh {
                 path: path.clone(),
                 kb: Some(cg[0].current_kb),
@@ -1744,14 +1748,17 @@ mod tests {
             "потолок = текущий current, без выдуманного числа"
         );
         assert_eq!(
-            reclaim_target(&snap, 0),
+            reclaim_target(&snap, 0, &view::Tree::default()),
             Some(Action::Reclaim {
                 path: path.clone(),
                 kb: cg[0].current_kb / 4,
             })
         );
         // Такого cgroup в /sys нет ⇒ замороженным он не считается.
-        assert_eq!(freeze_toggle(&snap, 0), Some(Action::FreezeCgroup { path }));
+        assert_eq!(
+            freeze_toggle(&snap, 0, &view::Tree::default()),
+            Some(Action::FreezeCgroup { path })
+        );
     }
 
     #[test]
@@ -1857,19 +1864,19 @@ ffffffffff600000-ffffffffff601000 r-xp 00000000 00:00 0 [vsyscall]
             .iter()
             .position(|p| p.pid == 10)
             .expect("держатель призраков");
-        match target_for(&snap, Plane::Processes, idx) {
+        match target_for(&snap, Plane::Processes, idx, &view::Tree::default()) {
             Some(Action::ReapGhosts { pid }) => assert_eq!(pid, 10),
             other => panic!("ожидался ReapGhosts, получено {other:?}"),
         }
         // Обычный процесс — сразу верхняя ступень, нижние здесь не помогут.
         let plain = ranked.iter().position(|p| p.pid == 60).unwrap();
         assert!(matches!(
-            target_for(&snap, Plane::Processes, plain),
+            target_for(&snap, Plane::Processes, plain, &view::Tree::default()),
             Some(Action::Kill { .. })
         ));
-        assert!(target_for(&snap, Plane::Balance, 0).is_none());
+        assert!(target_for(&snap, Plane::Balance, 0, &view::Tree::default()).is_none());
         assert!(matches!(
-            target_for(&snap, Plane::Cgroup, 0),
+            target_for(&snap, Plane::Cgroup, 0, &view::Tree::default()),
             Some(Action::KillCgroup { .. })
         ));
     }

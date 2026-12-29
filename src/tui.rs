@@ -61,7 +61,7 @@ impl Plane {
     pub fn steps_hint(self) -> &'static str {
         match self {
             Plane::Processes => "s стоп · o остудить · p выгрузить",
-            Plane::Cgroup => "f заморозить · h потолок · x сжать",
+            Plane::Cgroup => "f заморозить · h потолок · x сжать · v вид · o свернуть",
             Plane::Balance | Plane::Ns | Plane::Shmem | Plane::Caps => "",
         }
     }
@@ -104,6 +104,10 @@ pub struct App {
     /// По умолчанию — боевой режим выключен: клавиша `c` сначала только показывает,
     /// что бы произошло. `d` переключает.
     pub dry_run: bool,
+    /// Как показывать cgroup-плоскость: дерево (по умолчанию) или плоский список по
+    /// памяти. Состояние живёт здесь и уходит и в грид, и в drill-down, и в цели:
+    /// порядок рядов и порядок адресатов обязаны быть одним и тем же порядком.
+    pub cgroups: view::Tree,
     pub theme: Theme,
     pub engine: Engine,
     pub journal: Journal,
@@ -127,6 +131,7 @@ impl App {
             detail: false,
             pending: None,
             dry_run: true,
+            cgroups: view::Tree::default(),
             theme,
             engine,
             journal: Journal::default(),
@@ -155,7 +160,7 @@ impl App {
         match self.plane {
             Plane::Balance => view::balance_detail(&self.snap, self.sel),
             Plane::Processes => view::process_detail(&self.snap, self.sel),
-            Plane::Cgroup => view::cgroup_detail(&self.snap, self.sel),
+            Plane::Cgroup => view::cgroup_detail(&self.snap, self.sel, &self.cgroups),
             Plane::Ns => view::ns_detail(&self.snap, self.sel),
             Plane::Shmem => view::shmem_detail(&self.snap, self.sel),
             Plane::Caps => view::cap_detail(&self.snap, self.sel),
@@ -167,7 +172,7 @@ impl App {
     ///
     /// Размер терминала входит в подпись: после ресайза обязан выйти новый кадр, даже
     /// если данные не шевельнулись. Тема — тоже: смена палитры меняет каждый пиксель,
-    /// оставив текстовую сетку прежней. Подпись строится по тем же данным, что и
+    /// оставив текстовую сетку прежней. Режим списка cgroup — тоже: он меняет порядок и состав рядов, ничего не трогая в снимке. Подпись строится по тем же данным, что и
     /// экран, поэтому равные подписи обязаны давать равный экран — иначе «пропустить
     /// кадр» означало бы «потерять кадр» (`test_signature_agrees_with_the_rendered_screen`).
     pub fn frame_sig(&self, w: u16, h: u16) -> String {
@@ -175,13 +180,15 @@ impl App {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}\u{1}{}",
+            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}\u{1}{}\u{1}cgs={}+{}",
             self.plane.title(),
             self.sel,
             self.viewport,
             if self.dry_run { "dry" } else { "live" },
             if self.detail { "detail" } else { "" },
             self.theme.name,
+            self.cgroups.flat as u8,
+            self.cgroups.folded.len(),
         );
         for line in view::summary_lines(&self.snap) {
             let _ = writeln!(s, "{line}\u{2}{:?}", line.tone);
@@ -245,7 +252,7 @@ impl App {
         match self.plane {
             Plane::Balance => view::balance_grid(&self.snap),
             Plane::Processes => view::process_grid(&self.snap, self.limit),
-            Plane::Cgroup => view::cgroup_grid(&self.snap),
+            Plane::Cgroup => view::cgroup_grid(&self.snap, &self.cgroups),
             Plane::Ns => view::ns_grid(&self.snap, self.limit),
             Plane::Shmem => view::shmem_grid(&self.snap),
             Plane::Caps => view::cap_grid(&self.snap),
@@ -262,7 +269,9 @@ impl App {
             Plane::Balance | Plane::Caps => self.grid().len(),
             Plane::Processes => view::ranked_processes(&self.snap).len().min(self.limit),
             // Дерево и слепые зоны рисуются целиком и подряд — ряд за рядом.
-            Plane::Cgroup => view::plane_cgroups(&self.snap).len() + self.snap.blind_spots.len(),
+            Plane::Cgroup => {
+                view::plane_cgroups(&self.snap, &self.cgroups).len() + self.snap.blind_spots.len()
+            }
             Plane::Ns => self.snap.namespaces.domains.len().min(self.limit),
             Plane::Shmem => view::ranked_tmpfs(&self.snap).len() + self.snap.owners.sysv.len(),
         }
@@ -364,9 +373,8 @@ impl App {
             // `c` — единственная разрушающая клавиша: staged → armed → исполняется в цикле.
             KeyCode::Char('c') => {
                 self.pending = match self.pending.take() {
-                    None => {
-                        control::target_for(&self.snap, self.plane, self.sel).map(Pending::Staged)
-                    }
+                    None => control::target_for(&self.snap, self.plane, self.sel, &self.cgroups)
+                        .map(Pending::Staged),
                     Some(Pending::Staged(a)) => Some(Pending::Armed(a)),
                     Some(p @ Pending::Armed(_)) => Some(p),
                 };
@@ -378,6 +386,66 @@ impl App {
                     Some(p) => pending_tone(Some(p), self.dry_run),
                     None => Tone::Warn,
                 };
+                false
+            }
+            // `v` — режим cgroup-плоскости: дерево ↔ плоский список по памяти. По
+            // умолчанию дерево, потому что иерархия и есть смысл cgroup; плоский вид
+            // нужен, чтобы найти владельца, не разбираясь в дереве.
+            KeyCode::Char('v') if self.plane == Plane::Cgroup => {
+                self.pending = None;
+                self.cgroups.flat = !self.cgroups.flat;
+                let rows = self.selectable();
+                self.clamp_sel(rows);
+                self.say(
+                    if self.cgroups.flat {
+                        "cgroup: плоский список по убыванию памяти"
+                    } else {
+                        "cgroup: дерево, родитель раньше детей"
+                    },
+                    Tone::Muted,
+                );
+                false
+            }
+            // `o` в дереве сворачивает/разворачивает поддерево под курсором. Свернутая
+            // ветка не исчезает: её «своё» остаётся отдельной строкой, а итог считается
+            // по всем рядам, включая спрятанные.
+            KeyCode::Char('o') if self.plane == Plane::Cgroup && !self.cgroups.flat => {
+                self.pending = None;
+                let target = view::plane_cgroups(&self.snap, &self.cgroups)
+                    .get(self.sel)
+                    .map(|c| {
+                        (
+                            c.path.clone(),
+                            view::has_children(&self.snap, &c.path),
+                            c.path.replace(crate::ledger::cgroup::MOUNT, ""),
+                        )
+                    });
+                match target {
+                    None => self.say("под курсором нет cgroup", Tone::Warn),
+                    Some((path, foldable, name)) => {
+                        if !self.cgroups.toggle(&path, foldable) {
+                            self.say(
+                                format!("{name}: сворачивать нечего — детей в нашем дереве нет"),
+                                Tone::Warn,
+                            );
+                        } else {
+                            let rows = self.selectable();
+                            self.clamp_sel(rows);
+                            let folded = self.cgroups.folded.contains(path.as_str());
+                            self.say(
+                                format!(
+                                    "{name}: {}",
+                                    if folded {
+                                        "свёрнуто"
+                                    } else {
+                                        "развёрнуто"
+                                    }
+                                ),
+                                Tone::Muted,
+                            );
+                        }
+                    }
+                }
                 false
             }
             // Мягкие ступени лестницы: клавиша только готовит действие, подтверждение
@@ -401,13 +469,13 @@ impl App {
                         control::pageout_target(&self.snap, self.sel)
                     }
                     (KeyCode::Char('f'), Plane::Cgroup) => {
-                        control::freeze_toggle(&self.snap, self.sel)
+                        control::freeze_toggle(&self.snap, self.sel, &self.cgroups)
                     }
                     (KeyCode::Char('h'), Plane::Cgroup) => {
-                        control::cap_target(&self.snap, self.sel)
+                        control::cap_target(&self.snap, self.sel, &self.cgroups)
                     }
                     (KeyCode::Char('x'), Plane::Cgroup) => {
-                        control::reclaim_target(&self.snap, self.sel)
+                        control::reclaim_target(&self.snap, self.sel, &self.cgroups)
                     }
                     _ => None,
                 };
@@ -936,7 +1004,7 @@ mod tests {
     fn test_cgroup_selection_addresses_blind_spots_after_the_tree() {
         let mut a = app();
         a.set_plane(Plane::Cgroup);
-        let tree = view::plane_cgroups(&a.snap).len();
+        let tree = view::plane_cgroups(&a.snap, &view::Tree::default()).len();
         let blind = a.snap.blind_spots.len();
         assert_eq!(
             a.selectable(),
@@ -1076,20 +1144,75 @@ mod tests {
     }
 
     /// Ступень над процессом нельзя вызвать над cgroup: вместо выдуманного действия —
-    /// честное «здесь такой ступени нет».
+    /// честное «здесь такой ступени нет». `o` на cgroup — не процессная ступень, а
+    /// сворачивание ветки, поэтому её здесь нет намеренно.
     #[test]
     fn test_page_steps_refuse_a_plane_without_a_process() {
-        for key in ['o', 'p'] {
+        for key in ['s', 'o', 'p'] {
             let mut a = app();
-            a.set_plane(Plane::Cgroup);
+            a.set_plane(Plane::Balance);
             a.on_key(KeyCode::Char(key), KeyModifiers::NONE);
-            assert!(a.pending.is_none(), "`{key}` не придумывает цель на cgroup");
+            assert!(
+                a.pending.is_none(),
+                "`{key}` не придумывает цель на балансе"
+            );
             assert!(
                 a.status.contains("нет"),
                 "отказ обязан быть объяснён: {}",
                 a.status
             );
         }
+    }
+
+    /// Дерево cgroup: `v` меняет режим, `o` сворачивает ветку, и ни то ни другое не
+    /// притворяется управлением памятью — действие не взводится.
+    #[test]
+    fn test_cgroup_view_mode_and_folding_are_display_only() {
+        let mut a = app();
+        a.set_plane(Plane::Cgroup);
+        let rows = a.selectable();
+        assert!(!a.cgroups.flat, "по умолчанию — дерево");
+        a.on_key(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(a.cgroups.flat, "`v` переводит в плоский список");
+        assert!(a.pending.is_none(), "смена вида не взводит действие");
+        a.on_key(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(!a.cgroups.flat, "`v` возвращает в дерево");
+        // Сворачиваем родительский узел (первый ряд дерева).
+        let parent = view::plane_cgroups(&a.snap, &a.cgroups)[0].path.clone();
+        a.sel = 0;
+        a.on_key(KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(a.cgroups.folded.contains(parent.as_str()), "{parent}");
+        assert!(
+            a.selectable() < rows,
+            "свёрнутая ветка убирает ряды: {} → {}",
+            rows,
+            a.selectable()
+        );
+        assert!(a.pending.is_none(), "сворачивание не управление памятью");
+        a.on_key(KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(a.cgroups.folded.is_empty(), "`o` разворачивает обратно");
+        assert_eq!(a.selectable(), rows, "ряды вернулись целиком");
+        // Лист сворачивать нечего: отказать и сказать почему, а не отрапортовать
+        // «свёрнуто» там, где с глаз не ушло ни одного ряда.
+        let leaf = view::plane_cgroups(&a.snap, &a.cgroups)
+            .iter()
+            .find(|c| !view::has_children(&a.snap, &c.path))
+            .map(|c| c.path.clone())
+            .expect("в фикстуре есть лист");
+        let idx = view::plane_cgroups(&a.snap, &a.cgroups)
+            .iter()
+            .position(|c| c.path == leaf)
+            .unwrap();
+        a.sel = idx;
+        let before = a.selectable();
+        a.on_key(KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(!a.cgroups.folded.contains(leaf.as_str()), "{leaf}");
+        assert_eq!(a.selectable(), before, "отказ не должен менять список");
+        assert!(
+            a.status.contains("сворачивать нечего"),
+            "отказ обязан быть объяснён: {}",
+            a.status
+        );
     }
 
     /// Подсказка на панели обязана называть только те ступени, что действительно
@@ -1406,7 +1529,7 @@ mod tests {
     /// свою строку, а это ровно то, чего не должно быть в честном интерфейсе.
     #[test]
     fn test_row_lines_and_tones_stay_aligned() {
-        let g = view::cgroup_grid(&snapshot());
+        let g = view::cgroup_grid(&snapshot(), &view::Tree::default());
         let lines = row_lines(&g, 80);
         let tones = row_tones(&g);
         assert_eq!(lines.len(), tones.len(), "строки и тона по counts");
