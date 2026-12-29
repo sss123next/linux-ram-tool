@@ -8,6 +8,350 @@ msgstr ""
 "Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100 < 10 || n%100 >= 20) ? 1 : 2);\n"
 "X-Generator: examples/pot-extract.rs\n"
 
+#: src/view.rs
+msgid "      · …показаны крупнейшие {}, всего {} — список обрезали мы"
+msgstr ""
+
+#: src/view.rs
+msgid "  ↳ anon {} + file {} (из них shmem {}) + slab {} — всё это уже включает детей"
+msgstr ""
+
+#: src/view.rs
+msgid "  ↳ nattch={}, создал pid {}; shm_segsz ≠ занятая RAM (учтены только страницы)"
+msgstr ""
+
+#: src/view.rs
+msgid "  ↳ overcommit=2: потолок CommitLimit {} − Committed_AS {}"
+msgstr ""
+
+#: src/view.rs
+msgid "  ↳ shmem {} — файлы tmpfs этого контейнера; в нашем /proc/mounts их нет"
+msgstr ""
+
+#: src/view.rs
+msgid "  ↳ {} процессов не видно в нашем /proc: ядро рисует в cgroup.procs нуль. Память этого cgroup измерена и в балансе учтена — потеряны не байты, а имена"
+msgstr ""
+
+#: src/view.rs
+msgid "  ↳ частично это отсутствующие поля: {}"
+msgstr ""
+
+#: src/view.rs
+msgid "! СЛЕПАЯ ЗОНА · {} · {}{}"
+msgstr ""
+
+#: src/view.rs
+msgid "-- Shmem внутри Cached (не складывать)"
+msgstr ""
+
+#: src/view.rs
+msgid "-- нет в этом ядре"
+msgstr ""
+
+#: src/view.rs
+msgid "-- файловый кэш (Cached − Shmem)"
+msgstr ""
+
+#: src/view.rs
+msgid "/proc/sysvipc/shm недоступен"
+msgstr ""
+
+#: src/view.rs
+msgid "MemAvailable {} (оценка ядра) | Shmem {} — несбрасываем, это не «buff/cache»"
+msgstr ""
+
+#: src/view.rs
+msgid "PSS {} — это разрез по видимости, второе слагаемое баланса из него не делается"
+msgstr ""
+
+#: src/view.rs
+msgid "PSS неизвестен"
+msgstr ""
+
+#: src/view.rs
+msgid "PSS-разрез по доменам (не слагаемое баланса) · {} доменов"
+msgstr ""
+
+#: src/view.rs
+msgid "RAM тут держать нечему"
+msgstr ""
+
+#: src/control.rs
+msgid "ok (kill: pidfd закрыт — {})"
+msgstr ""
+
+#: src/view.rs
+msgid "pid наш"
+msgstr ""
+
+#: src/view.rs
+msgid "process_madvise (чужой mm)"
+msgstr ""
+
+#: src/view.rs
+msgid "read-only: kill/лимиты недоступны"
+msgstr ""
+
+#: src/view.rs
+msgid "tmpfs {} — занято {} из {}"
+msgstr ""
+
+#: src/view.rs
+msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
+msgstr ""
+
+#: src/view.rs
+msgid "volatile-маунтов {} · ни один не поддаётся замеру"
+msgstr ""
+
+#: src/view.rs
+msgid "{} proc · {} — оценка по процессам, измерить такой cgroup нечем"
+msgstr ""
+
+#: src/view.rs
+msgid "{}домен {} процессов · лидер pid {} ({}) · uid {}"
+msgstr ""
+
+#: src/view.rs
+msgid "ИТОГО «своё» (аддитивно)"
+msgstr ""
+
+#: src/view.rs
+msgid "НЕ УЧТЕНО"
+msgstr ""
+
+#: src/view.rs
+msgid "ПРИЗРАКИ: {} {}"
+msgstr ""
+
+#: src/view.rs
+msgid "без него slab_detail пуст"
+msgstr ""
+
+#: src/view.rs
+msgid "вложенность pid namespace {}: задача сидит глубже одного уровня"
+msgstr ""
+
+#: src/view.rs
+msgid "внутри"
+msgstr ""
+
+#: src/view.rs
+msgid "возможность"
+msgstr ""
+
+#: src/view.rs
+msgid "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок"
+msgstr ""
+
+#: src/view.rs
+msgid "да"
+msgstr ""
+
+#: src/view.rs
+msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел"
+msgstr ""
+
+#: src/view.rs
+msgid "доля used"
+msgstr ""
+
+#: src/view.rs
+msgid "домен namespace"
+msgstr ""
+
+#: src/view.rs
+msgid "есть"
+msgstr ""
+
+#: src/view.rs
+msgid "занято"
+msgstr ""
+
+#: src/view.rs
+msgid "запас до OOM {} (MemAvailable {} + свободный swap {}) — {}"
+msgstr ""
+
+#: src/view.rs
+msgid "запас до OOM неизмерим (MemAvailable {} · swap {}) — НЕ «покой»"
+msgstr ""
+
+#: src/view.rs
+msgid "из `{} proc` не прочитан `smaps_rollup` у {} — PSS их неизвестен, а не равен нулю"
+msgstr ""
+
+#: src/view.rs
+msgid "имя"
+msgstr ""
+
+#: src/view.rs
+msgid "использовано"
+msgstr ""
+
+#: src/view.rs
+msgid "источник"
+msgstr ""
+
+#: src/view.rs
+msgid "кандидат в unaccounted"
+msgstr ""
+
+#: src/view.rs
+msgid "комментарий"
+msgstr ""
+
+#: src/view.rs
+msgid "компонент"
+msgstr ""
+
+#: src/view.rs
+msgid "монтирования: {} · tmpfs/ramfs {} — только они держат RAM"
+msgstr ""
+
+#: src/view.rs
+msgid "мягкие ступени o/p открыты"
+msgstr ""
+
+#: src/control.rs
+msgid "наш предок: умрём вместе с сессией"
+msgstr ""
+
+#: src/view.rs
+msgid "не видно"
+msgstr ""
+
+#: src/view.rs
+msgid "не измерено"
+msgstr ""
+
+#: src/view.rs
+msgid "не показаны отдельно: память учтена один раз"
+msgstr ""
+
+#: src/view.rs
+msgid "нет"
+msgstr ""
+
+#: src/view.rs
+msgid "нет данных"
+msgstr ""
+
+#: src/view.rs
+msgid "нужен CAP_SYS_NICE в init user namespace"
+msgstr ""
+
+#: src/view.rs
+msgid "ограничений нет"
+msgstr ""
+
+#: src/view.rs
+msgid "освобождена"
+msgstr ""
+
+#: src/view.rs
+msgid "отличается: {}"
+msgstr ""
+
+#: src/view.rs
+msgid "память"
+msgstr ""
+
+#: src/view.rs
+msgid "память charge'ится в {} — за изоляцию отвечает не cgroup"
+msgstr ""
+
+#: src/view.rs
+msgid "плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет"
+msgstr ""
+
+#: src/view.rs
+msgid "поддерево {} · своё {} · depth {}"
+msgstr ""
+
+#: src/view.rs
+msgid "показаны крупнейшие {} из {}: список обрезали мы, а не ядро"
+msgstr ""
+
+#: src/view.rs
+msgid "посчитано"
+msgstr ""
+
+#: src/view.rs
+msgid "примечание"
+msgstr ""
+
+#: src/view.rs
+msgid "принудительный возврат памяти"
+msgstr ""
+
+#: src/view.rs
+msgid "процесс"
+msgstr ""
+
+#: src/view.rs
+msgid "процессы рисуют себе `{}` — путь от корня их cgroup namespace"
+msgstr ""
+
+#: src/view.rs
+msgid "размер/ ceiling"
+msgstr ""
+
+#: src/view.rs
+msgid "разных ФС {} · {} точек повторяют их — память учтена один раз"
+msgstr ""
+
+#: src/view.rs
+msgid "сам по себе ничего не гарантирует"
+msgstr ""
+
+#: src/view.rs
+msgid "сегментов нет"
+msgstr ""
+
+#: src/view.rs
+msgid "слагаемое модели: входит в «посчитано»"
+msgstr ""
+
+#: src/view.rs
+msgid "см. подробности по маунту"
+msgstr ""
+
+#: src/view.rs
+msgid "совпадает с нашим"
+msgstr ""
+
+#: src/view.rs
+msgid "список обрезали мы"
+msgstr ""
+
+#: src/view.rs
+msgid "срез: пересекается с другими строками, в «посчитано» не входит"
+msgstr ""
+
+#: src/view.rs
+msgid "убийство невидимых в /proc"
+msgstr ""
+
+#: src/view.rs
+msgid "удар по задаче, а не по номеру pid"
+msgstr ""
+
+#: src/view.rs
+msgid "участники: {} видно из нашего pid namespace, {} нарисованы нулём"
+msgstr ""
+
+#: src/view.rs
+msgid "участники: {} прочитано из {} · {}"
+msgstr ""
+
+#: src/view.rs
+msgid "участники: {} прочитано, {} — ни одного внутреннего номера не видно"
+msgstr ""
+
+#: src/view.rs
+msgid "это не «внутри чисто»"
+msgstr ""
+
 #: src/tui.rs
 msgid "язык: {} ({}) · перевод {} из {}"
 msgstr ""

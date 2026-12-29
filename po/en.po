@@ -18,5 +18,264 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+msgid "      · …показаны крупнейшие {}, всего {} — список обрезали мы"
+msgstr "      …top {} shown, {} total — the list was truncated by us"
+
+msgid "  ↳ anon {} + file {} (из них shmem {}) + slab {} — всё это уже включает детей"
+msgstr "  ↳ anon {} + file {} (of which shmem {}) + slab {} — children already included"
+
+msgid "  ↳ nattch={}, создал pid {}; shm_segsz ≠ занятая RAM (учтены только страницы)"
+msgstr "  ↳ nattch={}, created by pid {}; shm_segsz ≠ resident RAM (only faulted pages counted)"
+
+msgid "  ↳ overcommit=2: потолок CommitLimit {} − Committed_AS {}"
+msgstr "  ↳ overcommit=2: headroom CommitLimit {} − Committed_AS {}"
+
+msgid "  ↳ shmem {} — файлы tmpfs этого контейнера; в нашем /proc/mounts их нет"
+msgstr "  ↳ shmem {} — tmpfs files of this container; our /proc/mounts does not list them"
+
+msgid "  ↳ {} процессов не видно в нашем /proc: ядро рисует в cgroup.procs нуль. Память этого cgroup измерена и в балансе учтена — потеряны не байты, а имена"
+msgstr "  ↳ {} processes are invisible in our /proc: the kernel prints zero in cgroup.procs. This cgroup's memory is measured and counted in the balance — what is lost is names, not bytes"
+
+msgid "  ↳ частично это отсутствующие поля: {}"
+msgstr "  ↳ partly these are the missing fields: {}"
+
+msgid "! СЛЕПАЯ ЗОНА · {} · {}{}"
+msgstr "! BLIND SPOT · {} · {}{}"
+
+msgid "-- Shmem внутри Cached (не складывать)"
+msgstr "-- Shmem inside Cached (do not add them up)"
+
+msgid "-- нет в этом ядре"
+msgstr "-- not present in this kernel"
+
+msgid "-- файловый кэш (Cached − Shmem)"
+msgstr "-- page cache (Cached − Shmem)"
+
+msgid "/proc/sysvipc/shm недоступен"
+msgstr "/proc/sysvipc/shm unavailable"
+
+msgid "MemAvailable {} (оценка ядра) | Shmem {} — несбрасываем, это не «buff/cache»"
+msgstr "MemAvailable {} (kernel estimate) | Shmem {} — not reclaimable, this is not “buff/cache”"
+
+msgid "PSS {} — это разрез по видимости, второе слагаемое баланса из него не делается"
+msgstr "PSS {} — a split by visibility; the balance's second term is not built out of it"
+
+msgid "PSS неизвестен"
+msgstr "PSS unknown"
+
+msgid "PSS-разрез по доменам (не слагаемое баланса) · {} доменов"
+msgstr "PSS split by domain (not a balance term) · {} domains"
+
+msgid "RAM тут держать нечему"
+msgstr "Nothing here holds RAM"
+
+msgid "ok (kill: pidfd закрыт — {})"
+msgstr "ok (kill: pidfd closed — {})"
+
+msgid "pid наш"
+msgstr "pid is ours"
+
+msgid "process_madvise (чужой mm)"
+msgstr "process_madvise (someone else's mm)"
+
+msgid "read-only: kill/лимиты недоступны"
+msgstr "read-only: kill/limits unavailable"
+
+msgid "tmpfs {} — занято {} из {}"
+msgstr "tmpfs {} — {} used out of {}"
+
+msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
+msgstr "used {} = accounted {} + UNACCOUNTED {}"
+
+msgid "volatile-маунтов {} · ни один не поддаётся замеру"
+msgstr "{} volatile mounts · none of them measurable"
+
+msgid "{} proc · {} — оценка по процессам, измерить такой cgroup нечем"
+msgstr "{} proc · {} — estimate from processes, there is no way to measure this cgroup"
+
+msgid "{}домен {} процессов · лидер pid {} ({}) · uid {}"
+msgstr "{} domain {} processes · leader pid {} ({}) · uid {}"
+
+msgid "ИТОГО «своё» (аддитивно)"
+msgstr "TOTAL “own” (additive)"
+
+msgid "НЕ УЧТЕНО"
+msgstr "UNACCOUNTED"
+
+msgid "ПРИЗРАКИ: {} {}"
+msgstr "GHOSTS: {} {}"
+
+msgid "без него slab_detail пуст"
+msgstr "without it slab_detail is empty"
+
+msgid "вложенность pid namespace {}: задача сидит глубже одного уровня"
+msgstr "pid namespace nesting {}: the task sits deeper than one level"
+
+msgid "внутри"
+msgstr "inside"
+
+msgid "возможность"
+msgstr "capability"
+
+msgid "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок"
+msgstr "above our horizon: {} unread — memory above us is counted by an invisible ancestor"
+
+msgid "да"
+msgstr "yes"
+
+msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел"
+msgstr "tree: “·” is a level, ▸ is collapsed; anon/file/shmem are hierarchical, “own” is this node only"
+
+msgid "доля used"
+msgstr "share of used"
+
+msgid "домен namespace"
+msgstr "namespace domain"
+
+msgid "есть"
+msgstr "present"
+
+msgid "занято"
+msgstr "used"
+
+msgid "запас до OOM {} (MemAvailable {} + свободный swap {}) — {}"
+msgstr "headroom to OOM {} (MemAvailable {} + free swap {}) — {}"
+
+msgid "запас до OOM неизмерим (MemAvailable {} · swap {}) — НЕ «покой»"
+msgstr "OOM headroom is unmeasurable (MemAvailable {} · swap {}) — NOT “at rest”"
+
+msgid "из `{} proc` не прочитан `smaps_rollup` у {} — PSS их неизвестен, а не равен нулю"
+msgstr "out of `{} proc` the `smaps_rollup` of {} could not be read — their PSS is unknown, not zero"
+
+msgid "имя"
+msgstr "name"
+
+msgid "использовано"
+msgstr "used"
+
+msgid "источник"
+msgstr "source"
+
+msgid "кандидат в unaccounted"
+msgstr "candidate for unaccounted"
+
+msgid "комментарий"
+msgstr "comment"
+
+msgid "компонент"
+msgstr "component"
+
+msgid "монтирования: {} · tmpfs/ramfs {} — только они держат RAM"
+msgstr "mounts: {} · tmpfs/ramfs {} — only these hold RAM"
+
+msgid "мягкие ступени o/p открыты"
+msgstr "soft steps o/p are open"
+
+msgid "наш предок: умрём вместе с сессией"
+msgstr "our ancestor: we die together with the session"
+
+msgid "не видно"
+msgstr "not visible"
+
+msgid "не измерено"
+msgstr "not measured"
+
+msgid "не показаны отдельно: память учтена один раз"
+msgstr "not shown separately: the memory is counted once"
+
+msgid "нет"
+msgstr "no"
+
+msgid "нет данных"
+msgstr "no data"
+
+msgid "нужен CAP_SYS_NICE в init user namespace"
+msgstr "CAP_SYS_NICE in the init user namespace is required"
+
+msgid "ограничений нет"
+msgstr "no limits"
+
+msgid "освобождена"
+msgstr "released"
+
+msgid "отличается: {}"
+msgstr "differs: {}"
+
+msgid "память"
+msgstr "memory"
+
+msgid "память charge'ится в {} — за изоляцию отвечает не cgroup"
+msgstr "memory is charged to {} — isolation is enforced by something other than this cgroup"
+
+msgid "плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет"
+msgstr "flat list by descending memory: “own” adds up, “subtree” across a level — it does not"
+
+msgid "поддерево {} · своё {} · depth {}"
+msgstr "subtree {} · own {} · depth {}"
+
+msgid "показаны крупнейшие {} из {}: список обрезали мы, а не ядро"
+msgstr "showing the largest {} out of {}: the list was truncated by us, not by the kernel"
+
+msgid "посчитано"
+msgstr "accounted"
+
+msgid "примечание"
+msgstr "note"
+
+msgid "принудительный возврат памяти"
+msgstr "forced memory reclaim"
+
+msgid "процесс"
+msgstr "process"
+
+msgid "процессы рисуют себе `{}` — путь от корня их cgroup namespace"
+msgstr "processes draw themselves as `{}` — the path from the root of their cgroup namespace"
+
+msgid "размер/ ceiling"
+msgstr "size/ ceiling"
+
+msgid "разных ФС {} · {} точек повторяют их — память учтена один раз"
+msgstr "{} distinct filesystems · {} mount points duplicate them — the memory is counted once"
+
+msgid "сам по себе ничего не гарантирует"
+msgstr "on its own it guarantees nothing"
+
+msgid "сегментов нет"
+msgstr "no segments"
+
+msgid "слагаемое модели: входит в «посчитано»"
+msgstr "term of the model: included in “accounted”"
+
+msgid "см. подробности по маунту"
+msgstr "see the per-mount details"
+
+msgid "совпадает с нашим"
+msgstr "matches ours"
+
+msgid "список обрезали мы"
+msgstr "the list was truncated by us"
+
+msgid "срез: пересекается с другими строками, в «посчитано» не входит"
+msgstr "slice: overlaps other rows, not included in “accounted”"
+
+msgid "убийство невидимых в /proc"
+msgstr "killing what is invisible in /proc"
+
+msgid "удар по задаче, а не по номеру pid"
+msgstr "a strike at the task, not at a pid number"
+
+msgid "участники: {} видно из нашего pid namespace, {} нарисованы нулём"
+msgstr "members: {} visible from our pid namespace, {} drawn as zero"
+
+msgid "участники: {} прочитано из {} · {}"
+msgstr "members: {} read out of {} · {}"
+
+msgid "участники: {} прочитано, {} — ни одного внутреннего номера не видно"
+msgstr "members: {} read, {} — not a single internal number is visible"
+
+msgid "это не «внутри чисто»"
+msgstr "this is not “clean inside”"
+
 msgid "язык: {} ({}) · перевод {} из {}"
 msgstr "language: {} ({}) · translated {} of {}"
+

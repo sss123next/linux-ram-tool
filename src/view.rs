@@ -9,6 +9,7 @@
 
 use crate::ledger::inside::Inside;
 use crate::ledger::{cgroup, namespaces, Snapshot};
+use crate::t;
 use crate::theme::Tone;
 
 /// Строка данных и её смысл. Тон — не украшение: по нему TUI отличает
@@ -120,7 +121,7 @@ fn balance_lines(s: &Snapshot) -> Vec<Toned> {
         Tone::Unaccounted
     };
     let mut out = vec![Toned::new(
-        format!(
+        t!(
             "used {} = посчитано {} + НЕ УЧТЕНО {}",
             hum_u(b.used_kb),
             hum_u(b.modelled_kb),
@@ -129,7 +130,7 @@ fn balance_lines(s: &Snapshot) -> Vec<Toned> {
         gap,
     )];
     out.push(Toned::new(
-        format!(
+        t!(
             "MemAvailable {} (оценка ядра) | Shmem {} — несбрасываем, это не «buff/cache»",
             hum(b.mem_available_kb),
             hum(b.shmem_kb)
@@ -171,7 +172,7 @@ pub fn risk_lines(r: &crate::ledger::risk::Risk) -> Vec<Toned> {
     };
     let mut out = vec![match r.headroom_kb {
         Some(h) => Toned::new(
-            format!(
+            t!(
                 "запас до OOM {} (MemAvailable {} + свободный swap {}) — {}",
                 hum_u(h),
                 hum(r.mem_available_kb),
@@ -182,7 +183,7 @@ pub fn risk_lines(r: &crate::ledger::risk::Risk) -> Vec<Toned> {
         ),
         // Неизмеримый запас — не «спокойно» и не «плохо», а «не знаем»:blind.
         None => Toned::new(
-            format!(
+            t!(
                 "запас до OOM неизмерим (MemAvailable {} · swap {}) — НЕ «покой»",
                 hum(r.mem_available_kb),
                 hum_u(r.swap_total_kb)
@@ -202,7 +203,7 @@ pub fn risk_lines(r: &crate::ledger::risk::Risk) -> Vec<Toned> {
     }
     if r.strict_commit {
         out.push(Toned::new(
-            format!(
+            t!(
                 "  ↳ overcommit=2: потолок CommitLimit {} − Committed_AS {}",
                 hum(r.commit_limit_kb),
                 hum(r.committed_as_kb)
@@ -221,7 +222,7 @@ pub fn risk_lines(r: &crate::ledger::risk::Risk) -> Vec<Toned> {
 
 pub fn balance_grid(s: &Snapshot) -> Grid {
     let b = &s.balance;
-    let mut g = Grid::new(&["компонент", "память", "доля used"]);
+    let mut g = Grid::new(&[t!("компонент"), t!("память"), t!("доля used")]);
     let pct = |kb: i64| {
         if b.used_kb == 0 {
             "—".to_string()
@@ -243,7 +244,7 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
     );
     g.push(
         vec![
-            "использовано".into(),
+            t!("использовано").into(),
             hum_u(b.used_kb),
             pct(b.used_kb as i64),
         ],
@@ -268,7 +269,7 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
     }
     g.push(
         vec![
-            "посчитано".into(),
+            t!("посчитано").into(),
             hum_u(b.modelled_kb),
             pct(b.modelled_kb as i64),
         ],
@@ -276,7 +277,7 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
     );
     g.push(
         vec![
-            "НЕ УЧТЕНО".into(),
+            t!("НЕ УЧТЕНО").into(),
             hum_u(b.unaccounted_kb.unsigned_abs()),
             pct(b.unaccounted_kb),
         ],
@@ -286,7 +287,7 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
     g.push(vec!["".into(), "".into(), "".into()], Tone::Muted);
     g.push(
         vec![
-            "-- Shmem внутри Cached (не складывать)".into(),
+            t!("-- Shmem внутри Cached (не складывать)").into(),
             hum(b.shmem_kb),
             String::new(),
         ],
@@ -294,7 +295,7 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
     );
     g.push(
         vec![
-            "-- файловый кэш (Cached − Shmem)".into(),
+            t!("-- файловый кэш (Cached − Shmem)").into(),
             hum(b.file_only_kb),
             String::new(),
         ],
@@ -309,7 +310,7 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
     if !b.missing_fields.is_empty() {
         g.push(
             vec![
-                "-- нет в этом ядре".into(),
+                t!("-- нет в этом ядре").into(),
                 b.missing_fields.join(" "),
                 String::new(),
             ],
@@ -322,7 +323,7 @@ pub fn balance_grid(s: &Snapshot) -> Grid {
 /// Процессы: PSS как основная метрика (RSS суммирует общие страницы и врёт).
 pub fn process_grid(s: &Snapshot, limit: usize) -> Grid {
     let procs = ranked_processes(s);
-    let mut g = Grid::new(&["pid", "процесс", "PSS", "USS", "RSS", "swap"]);
+    let mut g = Grid::new(&["pid", t!("процесс"), "PSS", "USS", "RSS", "swap"]);
     for p in procs.iter().take(limit) {
         let tone = if p.unreadable_reason.is_some() {
             Tone::Blind
@@ -475,7 +476,7 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
                     vec![
                         format!("⋮ свёрнуто {n} — их «своё» здесь, память не исчезла"),
                         hum_u(away),
-                        "не видно".into(),
+                        t!("не видно").into(),
                         String::new(),
                         String::new(),
                         String::new(),
@@ -495,7 +496,7 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
     let mismatch = all.iter().filter(|c| c.own_mismatch).count();
     let hidden_procs: usize = all.iter().map(|c| c.hidden_procs).sum();
     let mut total = vec![
-        "ИТОГО «своё» (аддитивно)".into(),
+        t!("ИТОГО «своё» (аддитивно)").into(),
         hum_u(own_total),
         if folded_rows > 0 {
             format!("{} + {} свёрнуто", cs.len(), folded_rows)
@@ -520,7 +521,7 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
     // поэтому и действия нет, но адресат обязан быть назван.
     for b in s.blind_spots.iter() {
         let mut row = vec![
-            format!(
+            t!(
                 "! СЛЕПАЯ ЗОНА · {} · {}{}",
                 b.reason.label(),
                 b.processes,
@@ -533,7 +534,7 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
             "?".into(),
             // Ноль здесь означал бы «бесплатно», а не «неизвестно».
             if b.pss_kb == 0 && b.unmeasured > 0 {
-                "не измерено".into()
+                t!("не измерено").into()
             } else {
                 format!("PSS {}", hum_u(b.pss_kb))
             },
@@ -567,9 +568,9 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
     }
     let mut scope = vec![
         if tree.flat {
-            "плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет".into()
+            t!("плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет").into()
         } else {
-            "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел".into()
+            t!("дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел").into()
         },
         String::new(),
         String::new(),
@@ -582,7 +583,7 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
 /// Домены изоляции (nsfs) — **видимость**, а не память. PSS здесь разрез по мирам,
 /// второе слагаемое баланса из него не получается.
 pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
-    let mut g = Grid::new(&["домен namespace", "PSS", "proc", "uid", "cgroup"]);
+    let mut g = Grid::new(&[t!("домен namespace"), "PSS", "proc", "uid", "cgroup"]);
     let empty = || vec![String::new(); 4];
     for d in s.namespaces.domains.iter().take(limit) {
         let who = if d.ours {
@@ -597,9 +598,9 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
                 "{who} {} · {} · inode {}",
                 d.leader_name,
                 if d.ours {
-                    "совпадает с нашим".to_string()
+                    t!("совпадает с нашим").to_string()
                 } else {
-                    format!(
+                    t!(
                         "отличается: {}",
                         if d.differs.is_empty() {
                             "—".into()
@@ -663,9 +664,9 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
         let pss = if un == 0 && released > 0 {
             // Нечитаемые мертвы: их `mm` освобождён ядром, и «не измерено» было бы
             // страшнее правды. Здесь нечего измерять — байты уже отданы системе.
-            "освобождена".to_string()
+            t!("освобождена").to_string()
         } else if un == s.namespaces.unreadable {
-            "не измерено".to_string()
+            t!("не измерено").to_string()
         } else if un > 0 {
             format!("{} минимум", hum_u(s.namespaces.unreadable_pss_kb))
         } else {
@@ -695,7 +696,7 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
         g.push(row, tone);
     }
     let mut total = vec![
-        format!(
+        t!(
             "PSS-разрез по доменам (не слагаемое баланса) · {} доменов",
             s.namespaces.domains.len()
         ),
@@ -717,7 +718,12 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
 
 /// tmpfs + SysV shm: память без процесса-владельца.
 pub fn shmem_grid(s: &Snapshot) -> Grid {
-    let mut g = Grid::new(&["источник", "занято", "размер/ ceiling", "примечание"]);
+    let mut g = Grid::new(&[
+        t!("источник"),
+        t!("занято"),
+        t!("размер/ ceiling"),
+        t!("примечание"),
+    ]);
     let mut t: Vec<_> = s.owners.tmpfs.iter().collect();
     t.sort_by_key(|m| std::cmp::Reverse(m.used_kb));
     for m in t {
@@ -735,9 +741,9 @@ pub fn shmem_grid(s: &Snapshot) -> Grid {
         g.push(
             vec![
                 "SysV shm".into(),
-                "нет данных".into(),
+                t!("нет данных").into(),
                 String::new(),
-                "/proc/sysvipc/shm недоступен".into(),
+                t!("/proc/sysvipc/shm недоступен").into(),
             ],
             Tone::Blind,
         );
@@ -748,7 +754,7 @@ pub fn shmem_grid(s: &Snapshot) -> Grid {
                 "SysV shm".into(),
                 "0".into(),
                 String::new(),
-                "сегментов нет".into(),
+                t!("сегментов нет").into(),
             ],
             Tone::Ok,
         );
@@ -778,20 +784,20 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
     let a = &s.availability;
     let yes = |b: bool| {
         if b {
-            "да".to_string()
+            t!("да").to_string()
         } else {
-            "нет".to_string()
+            t!("нет").to_string()
         }
     };
     // «нет» — это отказ в праве, а не нейтральный факт: он должен быть красным,
     // кроме euid, где сам по себе он ничего не значит (см. комментарий в строке).
     let verdict = |b: bool| if b { Tone::Ok } else { Tone::Bad };
-    let mut g = Grid::new(&["возможность", "есть", "комментарий"]);
+    let mut g = Grid::new(&[t!("возможность"), t!("есть"), t!("комментарий")]);
     g.push(
         vec![
             "euid==0".into(),
             yes(a.euid_root),
-            "сам по себе ничего не гарантирует".into(),
+            t!("сам по себе ничего не гарантирует").into(),
         ],
         Tone::Text,
     );
@@ -802,7 +808,7 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
             if a.cgroup_fs_writable {
                 String::new()
             } else {
-                "read-only: kill/лимиты недоступны".into()
+                t!("read-only: kill/лимиты недоступны").into()
             },
         ],
         verdict(a.cgroup_fs_writable),
@@ -811,7 +817,7 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
         vec![
             "cgroup.kill".into(),
             yes(a.cgroup_kill),
-            "убийство невидимых в /proc".into(),
+            t!("убийство невидимых в /proc").into(),
         ],
         verdict(a.cgroup_kill),
     );
@@ -819,7 +825,7 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
         vec![
             "memory.reclaim".into(),
             yes(a.memory_reclaim),
-            "принудительный возврат памяти".into(),
+            t!("принудительный возврат памяти").into(),
         ],
         verdict(a.memory_reclaim),
     );
@@ -827,18 +833,18 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
         vec![
             "pidfd_send_signal".into(),
             yes(a.pidfd_signal),
-            "удар по задаче, а не по номеру pid".into(),
+            t!("удар по задаче, а не по номеру pid").into(),
         ],
         verdict(a.pidfd_signal),
     );
     g.push(
         vec![
-            "process_madvise (чужой mm)".into(),
+            t!("process_madvise (чужой mm)").into(),
             yes(a.madvise_remote),
             if a.madvise_remote {
-                "мягкие ступени o/p открыты".into()
+                t!("мягкие ступени o/p открыты").into()
             } else {
-                "нужен CAP_SYS_NICE в init user namespace".into()
+                t!("нужен CAP_SYS_NICE в init user namespace").into()
             },
         ],
         verdict(a.madvise_remote),
@@ -855,7 +861,7 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
         vec![
             "/proc/slabinfo".into(),
             yes(a.slabinfo_readable),
-            "без него slab_detail пуст".into(),
+            t!("без него slab_detail пуст").into(),
         ],
         verdict(a.slabinfo_readable),
     );
@@ -863,7 +869,7 @@ pub fn cap_grid(s: &Snapshot) -> Grid {
         vec![
             "/proc/vmallocinfo".into(),
             yes(a.vmallocinfo_readable),
-            "кандидат в unaccounted".into(),
+            t!("кандидат в unaccounted").into(),
         ],
         verdict(a.vmallocinfo_readable),
     );
@@ -922,7 +928,7 @@ pub fn process_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
     }
     if !p.deleted_holders.is_empty() {
         out.push(Toned::new(
-            format!(
+            t!(
                 "ПРИЗРАКИ: {} {}",
                 p.deleted_holders.len(),
                 p.deleted_holders.join(", ")
@@ -973,7 +979,7 @@ pub fn cgroup_detail(s: &Snapshot, sel: usize, tree: &Tree) -> Vec<Toned> {
     }
     {
         out.push(Toned::new(
-            format!(
+            t!(
                 "поддерево {} · своё {} · depth {}",
                 hum_u(c.current_kb),
                 hum_u(c.own_kb),
@@ -982,7 +988,7 @@ pub fn cgroup_detail(s: &Snapshot, sel: usize, tree: &Tree) -> Vec<Toned> {
             Tone::Text,
         ));
         out.push(Toned::new(
-            format!(
+            t!(
                 "  ↳ anon {} + file {} (из них shmem {}) + slab {} — всё это уже включает детей",
                 hum_u(c.anon_kb),
                 hum_u(c.file_kb),
@@ -1000,9 +1006,10 @@ pub fn cgroup_detail(s: &Snapshot, sel: usize, tree: &Tree) -> Vec<Toned> {
     }
     let shown = c.procs.len();
     out.push(Toned::new(
-        format!(
+        t!(
             "участники: {} видно из нашего pid namespace, {} нарисованы нулём",
-            shown, c.hidden_procs
+            shown,
+            c.hidden_procs
         ),
         if c.hidden_procs > 0 {
             Tone::Blind
@@ -1025,7 +1032,7 @@ pub fn cgroup_detail(s: &Snapshot, sel: usize, tree: &Tree) -> Vec<Toned> {
     }
     if c.hidden_procs > 0 {
         out.push(Toned::new(
-            format!(
+            t!(
                 "  ↳ {} процессов не видно в нашем /proc: ядро рисует в cgroup.procs нуль. Память этого cgroup измерена и в балансе учтена — потеряны не байты, а имена",
                 c.hidden_procs
             ),
@@ -1034,7 +1041,7 @@ pub fn cgroup_detail(s: &Snapshot, sel: usize, tree: &Tree) -> Vec<Toned> {
     }
     if c.shmem_kb > 0 {
         out.push(Toned::new(
-            format!(
+            t!(
                 "  ↳ shmem {} — файлы tmpfs этого контейнера; в нашем /proc/mounts их нет",
                 hum_u(c.shmem_kb)
             ),
@@ -1047,7 +1054,7 @@ pub fn cgroup_detail(s: &Snapshot, sel: usize, tree: &Tree) -> Vec<Toned> {
     if !tree.flat {
         match cgroup::parent_path(&c.path) {
             Some(p) if !c.parent_exists => out.push(Toned::new(
-                format!(
+                t!(
                     "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок",
                     p.replace(cgroup::MOUNT, "")
                 ),
@@ -1122,11 +1129,11 @@ fn ns_blind_detail(b: &cgroup::BlindSpot) -> Vec<Toned> {
     let mut out = vec![
         Toned::new(format!("СЛЕПАЯ ЗОНА · {}", b.reason.label()), Tone::Blind),
         Toned::new(
-            format!(
+            t!(
                 "{} proc · {} — оценка по процессам, измерить такой cgroup нечем",
                 b.processes,
                 if b.pss_kb == 0 && b.unmeasured > 0 {
-                    "PSS неизвестен".into()
+                    t!("PSS неизвестен").into()
                 } else {
                     format!("PSS {} минимум", hum_u(b.pss_kb))
                 }
@@ -1134,16 +1141,17 @@ fn ns_blind_detail(b: &cgroup::BlindSpot) -> Vec<Toned> {
             Tone::Blind,
         ),
         Toned::new(
-            format!(
+            t!(
                 "из `{} proc` не прочитан `smaps_rollup` у {} — PSS их неизвестен, а не равен нулю",
-                b.processes, b.unmeasured
+                b.processes,
+                b.unmeasured
             ),
             Tone::Muted,
         ),
     ];
     if b.drawn != b.path {
         out.push(Toned::new(
-            format!(
+            t!(
                 "процессы рисуют себе `{}` — путь от корня их cgroup namespace",
                 b.drawn
             ),
@@ -1190,7 +1198,7 @@ pub fn ns_detail(
     };
     let mut out = vec![
         Toned::new(
-            format!(
+            t!(
                 "{}домен {} процессов · лидер pid {} ({}) · uid {}",
                 if d.ours { "НАШ " } else { "" },
                 d.processes,
@@ -1201,14 +1209,14 @@ pub fn ns_detail(
             if d.ours { Tone::Ok } else { Tone::Header },
         ),
         Toned::new(
-            format!(
+            t!(
                 "PSS {} — это разрез по видимости, второе слагаемое баланса из него не делается",
                 hum_u(d.pss_kb)
             ),
             Tone::Muted,
         ),
         Toned::new(
-            format!(
+            t!(
                 "память charge'ится в {} — за изоляцию отвечает не cgroup",
                 match &d.cgroup {
                     Some(c) => c.clone(),
@@ -1292,7 +1300,7 @@ pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
     // Участники: наш номер и тот, что процесс видит сам.
     if i.pids.is_empty() {
         out.push(Toned::new(
-            format!(
+            t!(
                 "участники: {} прочитано, {} — ни одного внутреннего номера не видно",
                 i.pids.len(),
                 i.probed
@@ -1301,7 +1309,7 @@ pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
         ));
     } else {
         out.push(Toned::new(
-            format!(
+            t!(
                 "участники: {} прочитано из {} · {}",
                 i.pids.len(),
                 i.probed,
@@ -1355,7 +1363,7 @@ pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
         None => {
             let same = i.volatile_mounts.saturating_sub(i.tmpfs.len());
             out.push(Toned::new(
-                format!(
+                t!(
                     "монтирования: {} · tmpfs/ramfs {} — только они держат RAM",
                     i.mounts.len(),
                     i.volatile_mounts
@@ -1366,7 +1374,7 @@ pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
                 // Отдельной строкой, а не хвостом: хвост съедает ширина панели, а это
                 // ровно то, что не даёт перевести список маунтов в сумму.
                 out.push(Toned::new(
-                    format!(
+                    t!(
                         "разных ФС {} · {} точек повторяют их — память учтена один раз",
                         i.tmpfs.len(),
                         same
@@ -1430,7 +1438,7 @@ pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
         }
         if t.truncated {
             out.push(Toned::new(
-                format!(
+                t!(
                     "      · …показаны крупнейшие {}, всего {} — список обрезали мы",
                     crate::ledger::inside::MAX_FILES,
                     t.entries.unwrap_or(0)
@@ -1561,7 +1569,7 @@ fn tmpfs_sorted(i: &Inside) -> Vec<&crate::ledger::inside::InnerTmpfs> {
 pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
     let mut t = match tab {
         InsideTab::Pids => InsideTable {
-            grid: Grid::new(&["pid наш", "внутри", "pid ns", "PSS", "имя"]),
+            grid: Grid::new(&[t!("pid наш"), t!("внутри"), "pid ns", "PSS", t!("имя")]),
             rows: Vec::new(),
         },
         InsideTab::Tmpfs => InsideTable {
@@ -1652,7 +1660,7 @@ pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
                         String::new(),
                         String::new(),
                         String::new(),
-                        "это не «внутри чисто»".into(),
+                        t!("это не «внутри чисто»").into(),
                     ],
                     Tone::Bad,
                     InsideRow::Note,
@@ -1663,7 +1671,7 @@ pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
             if mounts.is_empty() {
                 t.push(
                     vec![
-                        format!(
+                        t!(
                             "volatile-маунтов {} · ни один не поддаётся замеру",
                             i.volatile_mounts
                         ),
@@ -1671,9 +1679,9 @@ pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
                         String::new(),
                         String::new(),
                         if i.volatile_mounts == 0 {
-                            "RAM тут держать нечему".into()
+                            t!("RAM тут держать нечему").into()
                         } else {
-                            "см. подробности по маунту".into()
+                            t!("см. подробности по маунту").into()
                         },
                     ],
                     Tone::Blind,
@@ -1744,7 +1752,7 @@ pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
                             String::new(),
                             String::new(),
                             format!("из {}", m.entries.unwrap_or(0)),
-                            "список обрезали мы".into(),
+                            t!("список обрезали мы").into(),
                         ],
                         Tone::Muted,
                         InsideRow::Note,
@@ -1759,7 +1767,7 @@ pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
                         String::new(),
                         String::new(),
                         String::new(),
-                        "не показаны отдельно: память учтена один раз".into(),
+                        t!("не показаны отдельно: память учтена один раз").into(),
                     ],
                     Tone::Muted,
                     InsideRow::Note,
@@ -1832,7 +1840,7 @@ pub fn inside_row_detail(i: &Inside, row: &InsideRow, through: u32) -> Vec<Toned
             ));
             if p.levels > 2 {
                 out.push(Toned::new(
-                    format!(
+                    t!(
                         "вложенность pid namespace {}: задача сидит глубже одного уровня",
                         p.levels - 1
                     ),
@@ -1899,7 +1907,7 @@ pub fn inside_row_detail(i: &Inside, row: &InsideRow, through: u32) -> Vec<Toned
             }
             if m.truncated {
                 out.push(Toned::new(
-                    format!(
+                    t!(
                         "показаны крупнейшие {} из {}: список обрезали мы, а не ядро",
                         m.files.len(),
                         m.entries.unwrap_or(0)
@@ -1963,7 +1971,7 @@ pub fn shmem_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
     mounts.sort_by_key(|m| std::cmp::Reverse(m.used_kb));
     if let Some(m) = mounts.get(sel) {
         out.push(Toned::new(
-            format!(
+            t!(
                 "tmpfs {} — занято {} из {}",
                 m.mountpoint,
                 hum_u(m.used_kb),
@@ -2021,9 +2029,10 @@ pub fn shmem_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
             Tone::Text,
         ));
         out.push(Toned::new(
-            format!(
+            t!(
                 "  ↳ nattch={}, создал pid {}; shm_segsz ≠ занятая RAM (учтены только страницы)",
-                seg.nattch, seg.creator_pid
+                seg.nattch,
+                seg.creator_pid
             ),
             Tone::Muted,
         ));
@@ -2045,9 +2054,9 @@ pub fn balance_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
     )];
     out.push(Toned::new(
         if row.get(0).starts_with("-- ") {
-            "срез: пересекается с другими строками, в «посчитано» не входит".to_string()
+            t!("срез: пересекается с другими строками, в «посчитано» не входит").to_string()
         } else {
-            "слагаемое модели: входит в «посчитано»".to_string()
+            t!("слагаемое модели: входит в «посчитано»").to_string()
         },
         Tone::Muted,
     ));
@@ -2055,7 +2064,7 @@ pub fn balance_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
         out.push(Toned::new("  ↳ ядро не объясняет эти байты ни одним полем meminfo: сюда попадают резервы драйверов, gpu/mdev, неучтённый slab и дырки модели", Tone::Unaccounted));
         if !s.balance.missing_fields.is_empty() {
             out.push(Toned::new(
-                format!(
+                t!(
                     "  ↳ частично это отсутствующие поля: {}",
                     s.balance.missing_fields.join(" ")
                 ),
@@ -2075,7 +2084,7 @@ pub fn cap_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
         Toned::new(format!("{}: {}", row.get(0), row.get(1)), row.tone),
         Toned::new(
             if row.get(2).is_empty() {
-                "ограничений нет".to_string()
+                t!("ограничений нет").to_string()
             } else {
                 row.get(2).to_string()
             },

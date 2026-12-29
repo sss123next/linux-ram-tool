@@ -23,5 +23,264 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "      · …показаны крупнейшие {}, всего {} — список обрезали мы"
+msgstr "      …显示最大的 {} 个，共 {} 个 —— 列表是我们截断的"
+
+msgid "  ↳ anon {} + file {} (из них shmem {}) + slab {} — всё это уже включает детей"
+msgstr "  ↳ 匿名 {} + 文件 {}（其中 shmem {}）+ slab {} —— 已含子级"
+
+msgid "  ↳ nattch={}, создал pid {}; shm_segsz ≠ занятая RAM (учтены только страницы)"
+msgstr "  ↳ nattch={}，创建者 pid {}；shm_segsz ≠ 实际占用 RAM（仅统计已映射页）"
+
+msgid "  ↳ overcommit=2: потолок CommitLimit {} − Committed_AS {}"
+msgstr "  ↳ overcommit=2：余量 CommitLimit {} − Committed_AS {}"
+
+msgid "  ↳ shmem {} — файлы tmpfs этого контейнера; в нашем /proc/mounts их нет"
+msgstr "  ↳ shmem {} —— 本容器的 tmpfs 文件；我们的 /proc/mounts 里没有它们"
+
+msgid "  ↳ {} процессов не видно в нашем /proc: ядро рисует в cgroup.procs нуль. Память этого cgroup измерена и в балансе учтена — потеряны не байты, а имена"
+msgstr "  ↳ 有 {} 个进程在我们的 /proc 中不可见：内核在 cgroup.procs 里填零。该 cgroup 的内存已测量并计入平衡 —— 丢失的是名字，不是字节"
+
+msgid "  ↳ частично это отсутствующие поля: {}"
+msgstr "  ↳ 部分原因是缺少这些字段：{}"
+
+msgid "! СЛЕПАЯ ЗОНА · {} · {}{}"
+msgstr "! 盲区 · {} · {}{}"
+
+msgid "-- Shmem внутри Cached (не складывать)"
+msgstr "-- Cached 内含 Shmem（不要相加）"
+
+msgid "-- нет в этом ядре"
+msgstr "-- 此内核没有"
+
+msgid "-- файловый кэш (Cached − Shmem)"
+msgstr "-- 页缓存（Cached − Shmem）"
+
+msgid "/proc/sysvipc/shm недоступен"
+msgstr "/proc/sysvipc/shm 不可读"
+
+msgid "MemAvailable {} (оценка ядра) | Shmem {} — несбрасываем, это не «buff/cache»"
+msgstr "MemAvailable {}（内核估算）| Shmem {} —— 不可回收，这不是 “buff/cache”"
+
+msgid "PSS {} — это разрез по видимости, второе слагаемое баланса из него не делается"
+msgstr "PSS {} —— 按可见性切的切片，平衡的第二项不是由它构成的"
+
+msgid "PSS неизвестен"
+msgstr "PSS 未知"
+
+msgid "PSS-разрез по доменам (не слагаемое баланса) · {} доменов"
+msgstr "按领域划分的 PSS（非平衡项）· {} 个领域"
+
+msgid "RAM тут держать нечему"
+msgstr "这里没有持有 RAM 的东西"
+
+msgid "ok (kill: pidfd закрыт — {})"
+msgstr "ok（kill：pidfd 已关闭 —— {}）"
+
+msgid "pid наш"
+msgstr "pid 就是我们自己"
+
+msgid "process_madvise (чужой mm)"
+msgstr "process_madvise（他人的 mm）"
+
+msgid "read-only: kill/лимиты недоступны"
+msgstr "只读：kill/限额 不可用"
+
+msgid "tmpfs {} — занято {} из {}"
+msgstr "tmpfs {} —— 已用 {}，共 {}"
+
+msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
+msgstr "已用 {} = 已核算 {} + 未核算 {}"
+
+msgid "volatile-маунтов {} · ни один не поддаётся замеру"
+msgstr "volatile 挂载点 {} 个 · 没有一个可测"
+
+msgid "{} proc · {} — оценка по процессам, измерить такой cgroup нечем"
+msgstr "{} proc · {} —— 按进程估算，这个 cgroup 无从测量"
+
+msgid "{}домен {} процессов · лидер pid {} ({}) · uid {}"
+msgstr "{} 领域 {} 个进程 · 领导者 pid {}（{}）· uid {}"
+
+msgid "ИТОГО «своё» (аддитивно)"
+msgstr "合计 “自有”（可相加）"
+
+msgid "НЕ УЧТЕНО"
+msgstr "未核算"
+
+msgid "ПРИЗРАКИ: {} {}"
+msgstr "幽灵进程：{} {}"
+
+msgid "без него slab_detail пуст"
+msgstr "没有它 slab_detail 为空"
+
+msgid "вложенность pid namespace {}: задача сидит глубже одного уровня"
+msgstr "pid namespace 嵌套 {}：任务位于比一层更深处"
+
+msgid "внутри"
+msgstr "内部"
+
+msgid "возможность"
+msgstr "能力"
+
+msgid "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок"
+msgstr "超出我们的视野：{} 无法读取 —— 我们之上的内存由看不见的祖先统计"
+
+msgid "да"
+msgstr "是"
+
+msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел"
+msgstr "树形：“·” 是一层，▸ 是已折叠；anon/文件/shmem 按层级累加，“自有” 只是本节点"
+
+msgid "доля used"
+msgstr "占已用比例"
+
+msgid "домен namespace"
+msgstr "namespace 领域"
+
+msgid "есть"
+msgstr "具备"
+
+msgid "занято"
+msgstr "已用"
+
+msgid "запас до OOM {} (MemAvailable {} + свободный swap {}) — {}"
+msgstr "距 OOM 余量 {}（MemAvailable {} + 空闲 swap {}）—— {}"
+
+msgid "запас до OOM неизмерим (MemAvailable {} · swap {}) — НЕ «покой»"
+msgstr "距 OOM 余量无法测量（MemAvailable {} · swap {}）—— 并非 “平静”"
+
+msgid "из `{} proc` не прочитан `smaps_rollup` у {} — PSS их неизвестен, а не равен нулю"
+msgstr "在 `{} proc` 中有 {} 个进程读不到 `smaps_rollup` —— 它们的 PSS 是未知，不是零"
+
+msgid "имя"
+msgstr "名称"
+
+msgid "использовано"
+msgstr "已用"
+
+msgid "источник"
+msgstr "来源"
+
+msgid "кандидат в unaccounted"
+msgstr "疑似未核算"
+
+msgid "комментарий"
+msgstr "说明"
+
+msgid "компонент"
+msgstr "组成"
+
+msgid "монтирования: {} · tmpfs/ramfs {} — только они держат RAM"
+msgstr "挂载点：{} · tmpfs/ramfs {} —— 只有它们持有 RAM"
+
+msgid "мягкие ступени o/p открыты"
+msgstr "软档位 o/p 已开放"
+
+msgid "наш предок: умрём вместе с сессией"
+msgstr "我们的祖先：与 session 共存亡"
+
+msgid "не видно"
+msgstr "不可见"
+
+msgid "не измерено"
+msgstr "未测量"
+
+msgid "не показаны отдельно: память учтена один раз"
+msgstr "不单独列出：内存只计一次"
+
+msgid "нет"
+msgstr "否"
+
+msgid "нет данных"
+msgstr "无数据"
+
+msgid "нужен CAP_SYS_NICE в init user namespace"
+msgstr "需要在 init user namespace 中的 CAP_SYS_NICE"
+
+msgid "ограничений нет"
+msgstr "没有限额"
+
+msgid "освобождена"
+msgstr "已释放"
+
+msgid "отличается: {}"
+msgstr "不一致：{}"
+
+msgid "память"
+msgstr "内存"
+
+msgid "память charge'ится в {} — за изоляцию отвечает не cgroup"
+msgstr "内存 charge 到 {} —— 负责隔离的不是这个 cgroup"
+
+msgid "плоский список по убыванию памяти: «своё» складывается, «поддерево» через уровень — нет"
+msgstr "按内存降序的平铺列表：“自有” 可相加，跨层级的 “子树” —— 不可"
+
+msgid "поддерево {} · своё {} · depth {}"
+msgstr "子树 {} · 自有 {} · 深度 {}"
+
+msgid "показаны крупнейшие {} из {}: список обрезали мы, а не ядро"
+msgstr "显示最大的 {} 个（共 {}）：列表是我们截断的，不是内核"
+
+msgid "посчитано"
+msgstr "已核算"
+
+msgid "примечание"
+msgstr "备注"
+
+msgid "принудительный возврат памяти"
+msgstr "强制回收内存"
+
+msgid "процесс"
+msgstr "进程"
+
+msgid "процессы рисуют себе `{}` — путь от корня их cgroup namespace"
+msgstr "进程把自己写成 `{}` —— 那是从其 cgroup namespace 根算起的路径"
+
+msgid "размер/ ceiling"
+msgstr "大小/ 上限"
+
+msgid "разных ФС {} · {} точек повторяют их — память учтена один раз"
+msgstr "不同文件系统 {} 个 · {} 个挂载点与它们重复 —— 内存只计一次"
+
+msgid "сам по себе ничего не гарантирует"
+msgstr "本身不保证任何事"
+
+msgid "сегментов нет"
+msgstr "没有段"
+
+msgid "слагаемое модели: входит в «посчитано»"
+msgstr "模型项：计入 “已核算”"
+
+msgid "см. подробности по маунту"
+msgstr "详见挂载点详情"
+
+msgid "совпадает с нашим"
+msgstr "与我们一致"
+
+msgid "список обрезали мы"
+msgstr "列表由我们截断"
+
+msgid "срез: пересекается с другими строками, в «посчитано» не входит"
+msgstr "切片：与其他行重叠，不计入 “已核算”"
+
+msgid "убийство невидимых в /proc"
+msgstr "杀死在 /proc 中不可见的进程"
+
+msgid "удар по задаче, а не по номеру pid"
+msgstr "打击的是任务，不是 pid 编号"
+
+msgid "участники: {} видно из нашего pid namespace, {} нарисованы нулём"
+msgstr "成员：从我们的 pid namespace 可见 {} 个，{} 个被画成零"
+
+msgid "участники: {} прочитано из {} · {}"
+msgstr "成员：读到 {} 个（来自 {}）· {}"
+
+msgid "участники: {} прочитано, {} — ни одного внутреннего номера не видно"
+msgstr "成员：读到 {} 个，{} 个 —— 完全看不到任何内部编号"
+
+msgid "это не «внутри чисто»"
+msgstr "这不代表 “内部干净”"
+
 msgid "язык: {} ({}) · перевод {} из {}"
 msgstr "语言：{}（{}）· 已翻译 {} / {}"
+

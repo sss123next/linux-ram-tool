@@ -19,6 +19,7 @@
 //!
 //! Порядок ступеней — см. docs/PLAN.md §5.
 
+use crate::t;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -506,7 +507,7 @@ impl Guard {
         if pid == self.self_pid {
             return "это мы сами".into();
         }
-        "наш предок: умрём вместе с сессией".into()
+        t!("наш предок: умрём вместе с сессией").into()
     }
 
     /// Родитель из `/proc/PID/status`; `None`, если процесс уже исчез.
@@ -916,7 +917,7 @@ fn signal(pid: u32, sig: i32) -> String {
         Err(e) if pidfd_falls_back(&e) => {
             let via_kill = errno_str(unsafe { libc::kill(pid as libc::pid_t, sig) });
             if via_kill == "ok" {
-                format!(
+                t!(
                     "ok (kill: pidfd закрыт — {})",
                     strerror(e.raw_os_error().unwrap_or(0))
                 )
