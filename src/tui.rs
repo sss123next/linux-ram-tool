@@ -1283,32 +1283,37 @@ fn draw_frame(term: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> i
     Ok(())
 }
 
-/// Интервал обновления снапшота, пока картинка живая.
-const REFRESH: Duration = Duration::from_secs(2);
-/// Полка, до которой растягивается опрос, когда на экране ничего не меняется.
-const REFRESH_MAX: Duration = Duration::from_secs(20);
+/// Шаг live-обновления по умолчанию. `--refresh` перебивает его, а `--help` обязан
+/// называть это же число — за согласованностью следит тест в `main.rs`.
+pub const REFRESH: Duration = Duration::from_secs(10);
+/// Абсолютная полка расхождения: дальше минуты данные начинают отставать от
+/// реальности незаметно для пользователя.
+const REFRESH_MAX: Duration = Duration::from_secs(60);
 
-/// Пока кадр не меняется, обход `/proc` дорожает вдвое за пропуск (2→4→8→16 с, не
-/// дальше полки): дороже обхода в цикле ничего нет, а платить ему за отсутствие
-/// изменений незачем. Любой клавишный ввод или изменившийся кадр возвращают 2 с.
-fn backoff(skips: u32) -> Duration {
-    REFRESH
+/// Пока кадр не меняется, обход `/proc` дорожает вдвое за пропуск (при шаге 10 с —
+/// 10→20→40→60): дороже обхода в цикле ничего нет, а платить ему за отсутствие
+/// изменений незачем. Любой клавишный ввод или изменившийся кадр возвращают шаг.
+/// Полка не имеет права увести ниже настроенного шага: `--refresh 120` обязано
+/// означать 120 с, а не «раз уж есть полка в минуту — шестьдесят».
+fn backoff(skips: u32, interval: Duration) -> Duration {
+    interval
         .saturating_mul(1u32 << skips.min(3))
-        .min(REFRESH_MAX)
+        .min(REFRESH_MAX.max(interval))
 }
 
 /// Цикл рисует по событию, а не по будильнику: кадр выходит только когда подпись
 /// экрана изменилась. Таймер остался, но он обновляет данные, а не терминал, и на
-/// тихой машине растягивается до `REFRESH_MAX`. `event::poll` возвращается на первой
-/// же клавише, поэтому отзывчивость от длинного ожидания не страдает.
-pub fn run(theme: Theme) -> Result<()> {
+/// тихой машине растягивается вдвое за пропуск — до `REFRESH_MAX`, либо до самого
+/// `refresh`, если пользователь попросил шаг больше полки. `event::poll`
+/// возвращается на первой же клавише, поэтому отзывчивость от ожидания не страдает.
+pub fn run(theme: Theme, refresh: Duration) -> Result<()> {
     let mut app = App::with_theme(crate::ledger::snapshot()?, theme);
     let mut term = setup()?;
     let mut last_sig = String::new();
     let mut skips = 0u32;
     // Первый снимок уже снят в `App::new`, поэтому следующий — через полный интервал,
     // а не немедленно: двойной обход `/proc` на старте был бы чистым расточительством.
-    let mut next = Instant::now() + REFRESH;
+    let mut next = Instant::now() + refresh;
     let result = loop {
         let size = term.size()?;
         let sig = app.frame_sig(size.width, size.height);
@@ -1335,7 +1340,7 @@ pub fn run(theme: Theme) -> Result<()> {
                     }
                     // Интерес к машине вернулся: не растягиваем опрос.
                     skips = 0;
-                    next = Instant::now() + REFRESH;
+                    next = Instant::now() + refresh;
                 }
                 Event::Resize(_, _) => {}
                 _ => {}
@@ -1345,7 +1350,7 @@ pub fn run(theme: Theme) -> Result<()> {
             if let Err(e) = app.refresh() {
                 app.status = format!("ошибка обновления: {e}");
             }
-            next = Instant::now() + backoff(skips);
+            next = Instant::now() + backoff(skips, refresh);
         }
     };
     teardown(&mut term);
@@ -1883,17 +1888,34 @@ mod tests {
     }
 
     /// Растяжение опроса — только для тишины: дальше полки не идём, иначе данные
-    /// начнут отставать от реальности незаметно для пользователя.
+    /// начинают отставать от реальности незаметно. Полка обязана оставаться и
+    /// полкой (ветка `.min` живая), и полом: увести таймер чаще настроенного шага —
+    /// значит обновлять данные чаще, чем пользователь просил.
     #[test]
     fn test_polling_backs_off_only_while_nothing_changes() {
-        assert_eq!(backoff(0), Duration::from_secs(2));
-        assert_eq!(backoff(1), Duration::from_secs(4));
-        assert_eq!(backoff(2), Duration::from_secs(8));
-        assert_eq!(backoff(3), Duration::from_secs(16));
+        assert_eq!(REFRESH, Duration::from_secs(10), "шаг по умолчанию — 10 с");
+        assert_eq!(backoff(0, REFRESH), Duration::from_secs(10));
+        assert_eq!(backoff(1, REFRESH), Duration::from_secs(20));
+        assert_eq!(backoff(2, REFRESH), Duration::from_secs(40));
         assert_eq!(
-            backoff(99),
-            Duration::from_secs(16),
+            backoff(3, REFRESH),
+            Duration::from_secs(60),
+            "вот здесь полка и должна сработать"
+        );
+        assert_eq!(
+            backoff(99, REFRESH),
+            Duration::from_secs(60),
             "дальше полки не растягиваем"
+        );
+        assert_eq!(
+            backoff(99, Duration::from_secs(2)),
+            Duration::from_secs(16),
+            "мелкий шаг дорастает до своей полки, не до минутной"
+        );
+        assert_eq!(
+            backoff(99, Duration::from_secs(120)),
+            Duration::from_secs(120),
+            "полка не имеет права звать нас раньше настроенного шага"
         );
     }
 

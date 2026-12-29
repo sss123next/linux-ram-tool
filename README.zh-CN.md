@@ -4,10 +4,10 @@
 
 **用 Rust 编写的 Linux 内存全量记账:收支是对得上的,不是「应该对得上」。**
 
-状态:**可用的程序**(2026 年 12 月)。`src/` 中共 14 733 行 Rust,其中
-4 557 行是测试;239 个测试(lib 232 个 + 二进制 7 个),
+状态:**可用的程序**(2026 年 12 月)。`src/` 中共 14 841 行 Rust,其中
+4 605 行是测试;240 个测试(lib 232 个 + 二进制 8 个),
 `nix develop --command cargo build` 可以构建。TUI 里六个平面,给脚本用的
-`--json`,执行动作的 `--act`,三种界面语言。
+`--json`,执行动作的 `--act`,可调的轮询步长 (`--refresh`),三种界面语言。
 
 不藏私:这个程序**负责算清楚并提出建议,不负责替你动手**。任何动作都要二次上膛
 (`c` 按两下)或 `--apply`,每一次拒绝都用文字说出理由,而不是沉默。有些东西它
@@ -100,7 +100,11 @@ namespace 逐个 `setns` → `chroot("/")` → `exec`,并配有保证「与 sess
 懂这行含义的一方决定——色调出自 `view`,而不是旁边那个字符。
 
 **这里没有的东西。** 不是守护进程:没有时间序列、没有图、没有告警——只有快照加
-实时刷新。没有配置文件:只有参数和按键,`~/.config` 里什么都不读。第 5 档
+实时刷新,步长 10 秒(`--refresh 秒`)。画面静止时轮询每个间隔翻一倍——10→20→40→60
+秒,到此为止:再往下数字就开始悄悄地落后,而悄悄落后的数字比刷新得少的界面更糟。
+定时器不会比设定的步长更勤,`0` 不接受(没有停顿地扫 `/proc` 不是「更实时」,是烧
+CPU);`--json` 和 `--act` 里根本没有步长——那里只拍一次,所以 `--refresh` 在那里用
+文字拒绝,而不是默默不理。没有配置文件:只有参数和按键,`~/.config` 里什么都不读。第 5 档
 (`oom_score_adj`)不做——没有活的 `oom_score_adj_min`,承诺就无法兑现;把进程迁移进
 自己的子 cgroup(第 6 档)是有意不实现,尽管在委派出来的子树里这已经可行。动作不
 碰盲区:那里根本没有 `cgroup.kill` 这个文件。
@@ -118,6 +122,7 @@ $CARGO_TARGET_DIR/release/linux-ram-tool            # TUI,不要求 root
 
 ```console
 $ linux-ram-tool --json | jq '.balance'      # 机器可读快照(永不本地化)
+$ linux-ram-tool --refresh 5                 # TUI:每 5 秒轮询一次(默认 10)
 $ linux-ram-tool --act stop:4242             # dry-run:先展示意图
 $ linux-ram-tool --act stop:4242 --apply     # 真正执行同一件事
 $ linux-ram-tool --act high:/sys/fs/cgroup/user.slice:512 --apply
@@ -170,7 +175,7 @@ dry-run: ничего не изменено; повторите с --apply
 CARGO_TARGET_DIR=/tmp/linux-ram-tool-target nix develop --command cargo test
 ```
 
-**239 个测试,不需要 root、不需要网络也是绿的**(lib 232 个 + 二进制 7 个)——从带
+**240 个测试,不需要 root、不需要网络也是绿的**(lib 232 个 + 二进制 8 个)——从带
 ` (deleted)` 后缀的 `/proc/<pid>/cgroup` 解析与树形折叠,到从翻译目录自己的文件头里
 取出的复数公式。门禁还包括 `cargo clippy --all-targets -- -D warnings` 与
 `cargo fmt --check`。活的 TUI 另外验:二进制在**自己的** tmux socket 里跑真实的

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -10,6 +11,11 @@ use linux_ram_tool::theme::{Theme, ThemeName};
 const ACT_HELP: &str = "kill|term|stop|cont|chill|pageout:<pid> | reap:<pid> | shm:<shmid> | \
                         enter:<pid> | cgroup|freeze|thaw:<путь> | high:<путь>:<МиБ|max> | \
                         reclaim:<путь>:<МиБ>";
+
+/// Текст помощи `--refresh` живёт константой, чтобы тест сверил обещанное в `--help`
+/// с шагом, который действительно стоит в `tui`.
+const REFRESH_HELP: &str = "Интервал live-обновления снапшота в TUI, сек (по умолчанию 10; на \
+                            тишине опрос растягивается вдвое за пропуск, но не дальше минуты)";
 
 #[derive(Parser)]
 #[command(about = "RAM monitoring and management — full accounting ledger")]
@@ -26,6 +32,10 @@ struct Cli {
     /// Дописать журнал действий в JSONL
     #[arg(long, value_name = "ФАЙЛ")]
     journal: Option<PathBuf>,
+    /// См. `REFRESH_HELP`. Принимается только для TUI: в `--json` и `--act` снимок
+    /// снимается один раз, и интервала там нет.
+    #[arg(long, value_name = "СЕК", value_parser = parse_refresh, help = REFRESH_HELP)]
+    refresh: Option<u64>,
     /// Палитра TUI: edge | dark | light (переключается на `t`).
     #[arg(long, value_name = "ТЕМА", default_value = "edge", value_parser = parse_theme)]
     theme: ThemeName,
@@ -58,6 +68,39 @@ fn parse_lang(s: &str) -> Result<String, String> {
 fn parse_theme(s: &str) -> Result<ThemeName, String> {
     s.parse::<ThemeName>()
         .map_err(|_| format!("ждём одно из: {}", ThemeName::list()))
+}
+
+/// Ноль не принимается: «0 секунд» — это не «максимально живо», а обход `/proc` без
+/// паузы, и увидеть это пользователь обязан в отказе словами, а не в висящем
+/// интерфейсе. Дробных секунд нет: обход `/proc` на сотнях процессов всё равно
+/// дольше десятой доли, а мнимая точность была бы обещанием, которое мы не держим.
+fn parse_refresh(s: &str) -> Result<u64, String> {
+    let value = s.trim();
+    let secs = value
+        .parse::<u64>()
+        .map_err(|_| format!("ждём целое число секунд больше нуля, а не «{value}»"))?;
+    if secs == 0 {
+        return Err(
+            "0 секунд — это не интервал: обход /proc без паузы съест процессор, а свежее данные \
+             от этого не станут"
+                .to_owned(),
+        );
+    }
+    Ok(secs)
+}
+
+/// Интервал имеет смысл только там, где есть цикл: в `--json` и `--act` снимок
+/// снимается один раз. Молча проигнорированный флаг врёт в ту же сторону, что и
+/// молчаливый ноль, поэтому отказ называется словами.
+fn refresh_interval(refresh: Option<u64>, interactive: bool) -> Result<Option<Duration>> {
+    match (refresh, interactive) {
+        (Some(_), false) => bail!(
+            "--refresh работает только в TUI: в --json и --act снимок снимается один раз, \
+             интервала нет"
+        ),
+        (Some(secs), true) => Ok(Some(Duration::from_secs(secs))),
+        (None, _) => Ok(None),
+    }
 }
 
 /// Разбор `--act`. Формат намеренно плоский: действие должно читаться в истории shell.
@@ -121,6 +164,9 @@ fn main() -> Result<()> {
     // которого локализация не касается, а всё человеческое — включая текст
     // ошибки — обязано выйти на выбранном языке.
     i18n::configure(&cli.lang);
+    // Флаг-призрак не имеет права притворяться исполненным, поэтому интервал
+    // спрашивается до развилки, где он уже ничего не значит.
+    let refresh = refresh_interval(cli.refresh, !cli.json && cli.act.is_none())?;
     if cli.json {
         println!(
             "{}",
@@ -148,7 +194,10 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    linux_ram_tool::tui::run(Theme::of(cli.theme))?;
+    linux_ram_tool::tui::run(
+        Theme::of(cli.theme),
+        refresh.unwrap_or(linux_ram_tool::tui::REFRESH),
+    )?;
     Ok(())
 }
 
@@ -300,5 +349,42 @@ mod tests {
                 language.code
             );
         }
+    }
+
+    /// `--refresh` — настоящий флаг, а не украшение: принимает только положительное
+    /// число секунд, живёт только в TUI и обещает в `--help` ровно тот шаг, который
+    /// стоит в коде, а не тот, что был на момент правки строки помощи.
+    #[test]
+    fn test_refresh_flag_is_positive_tui_only_and_agrees_with_help() {
+        assert_eq!(parse_refresh("10").unwrap(), 10);
+        assert_eq!(parse_refresh(" 5 ").unwrap(), 5, "пробел — не опечатка");
+        assert!(
+            parse_refresh("0").is_err(),
+            "ноль секунд — это гонка по /proc, а не интервал"
+        );
+        assert!(parse_refresh("полсекунды").is_err());
+        assert!(parse_refresh("-1").is_err());
+
+        let secs = linux_ram_tool::tui::REFRESH.as_secs().to_string();
+        assert!(
+            REFRESH_HELP.contains(&secs),
+            "--help обещает не тот шаг, что в коде: {REFRESH_HELP} против {secs} с"
+        );
+
+        assert_eq!(
+            refresh_interval(Some(5), true).unwrap(),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(refresh_interval(None, true).unwrap(), None);
+        assert_eq!(
+            refresh_interval(None, false).unwrap(),
+            None,
+            "без флага ни один режим ничего не обязан объяснять"
+        );
+        let err = refresh_interval(Some(5), false).unwrap_err().to_string();
+        assert!(
+            err.contains("--json") && err.contains("--act"),
+            "отказ обязан назвать режимы, где интервала нет: {err}"
+        );
     }
 }
