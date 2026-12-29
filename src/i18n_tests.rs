@@ -719,7 +719,12 @@ fn покрытие_каталога_не_выходит_за_размер_ша�
     // каталога: пустой `po/en.po` не имеет права рапортовать «0 из 0».
     let phrases = POT
         .lines()
-        .filter(|line| line.starts_with("msgid \"") && *line != "msgid \"\"")
+        .filter(|line| {
+            // Запись — это либо обычная фраза, либо нулевая форма счётной: `msgid[1..]`
+            // описывают исходник и своей фразой не являются.
+            (line.starts_with("msgid \"") || line.starts_with("msgid[0] \""))
+                && *line != "msgid \"\""
+        })
         .count();
     assert_eq!(
         total, phrases,

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::ledger::{Availability, Snapshot};
+use crate::ledger::{du, Availability, Snapshot};
 use crate::tui::Plane;
 use crate::view;
 
@@ -93,10 +93,22 @@ pub enum Action {
     ReapGhosts {
         pid: u32,
     },
-    /// Удаление файла tmpfs внутри чужого mount namespace через `/proc/<pid>/root`.
+    /// Снять один узел с tmpfs. `path` — путь внутри самой filesystem'ы (не
+    /// `/proc/...`), `at` — как до неё добраться: своей или через `/proc/<pid>/root`.
+    /// `want` — `dev:ino` с момента замера: курсор мог простоять минуты, путь за
+    /// это время переписывают, и удалять по устаревшему курсору — значит удалить
+    /// подменённый файл.
     RemoveTmpfsFile {
-        through_pid: u32,
+        at: du::Place,
         path: String,
+        want: Option<du::Stable>,
+    },
+    /// То же для поддерева: файлы раньше каталогов, каталоги — от глубоких к
+    /// близким. Обход обязан пройти всё дерево, иначе не удаляется ничего.
+    RemoveTmpfsTree {
+        at: du::Place,
+        path: String,
+        want: Option<du::Stable>,
     },
     RemoveShm {
         shmid: u64,
@@ -117,6 +129,7 @@ impl Action {
             Action::Reclaim { .. } => LADDER[4],
             Action::ReapGhosts { .. }
             | Action::RemoveTmpfsFile { .. }
+            | Action::RemoveTmpfsTree { .. }
             | Action::RemoveShm { .. } => LADDER[5],
             Action::Pageout { .. } => LADDER[7],
             Action::Chill { .. } => LADDER[6],
@@ -144,8 +157,11 @@ impl Action {
             Action::Chill { pid } => format!("MADV_COLD {pid}"),
             Action::Pageout { pid } => format!("MADV_PAGEOUT {pid}"),
             Action::ReapGhosts { pid } => format!("призраки pid {pid}"),
-            Action::RemoveTmpfsFile { through_pid, path } => {
-                format!("unlink {path} (через pid {through_pid})")
+            Action::RemoveTmpfsFile { at, path, .. } => {
+                format!("unlink {}{path}", place_via(*at))
+            }
+            Action::RemoveTmpfsTree { at, path, .. } => {
+                format!("unlink -r {}{path}", place_via(*at))
             }
             Action::RemoveShm { shmid } => format!("shmctl(IPC_RMID) #{shmid}"),
             Action::Enter { pid } => format!("setns вход в namespace {pid}"),
@@ -169,7 +185,10 @@ impl Action {
             }
             Action::Pageout { .. } => "выгружает приватные страницы в swap, mlocked не трогает",
             Action::ReapGhosts { .. } => "вернёт ровно размер удалённых файлов",
-            Action::RemoveTmpfsFile { .. } => "вернёт размер файла, когда держатели закроют fd",
+            Action::RemoveTmpfsFile { .. } => "вернёт занятое файлом, когда держатели закроют fd",
+            Action::RemoveTmpfsTree { .. } => {
+                "вернёт занятое поддеревом, когда держатели закроют fd"
+            }
             Action::RemoveShm { .. } => "RMID: страницы уйдут после отсоединения всех держателей",
             Action::Enter { .. } => "RAM не меняет: только смотрим изнутри, мир не трогаем",
             Action::Terminate { .. } => "освободит всё, если процесс согласен умереть от SIGTERM",
@@ -239,7 +258,16 @@ impl Action {
             // гадать по euid здесь нечего — отказ обязан быть услышан, а не придуман
             // заранее.
             Action::Enter { .. } => Ok(()),
-            Action::RemoveTmpfsFile { .. } | Action::RemoveShm { .. } => {
+            Action::RemoveTmpfsFile { at, .. } | Action::RemoveTmpfsTree { at, .. } => {
+                match at.carrier() {
+                    // Чужой mount namespace без root не открыть, а права на сам
+                    // файл ядро проверит само: выдумывать отказ по euid здесь —
+                    // значит отказать законному unlink своего же файла.
+                    Some(_) if !av.euid_root => Err("чужие namespace требуют root".into()),
+                    _ => Ok(()),
+                }
+            }
+            Action::RemoveShm { .. } => {
                 if av.euid_root {
                     Ok(())
                 } else {
@@ -322,30 +350,66 @@ pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize, tree: &view::Tree) 
                 path: c.path.clone(),
             })
         }
-        Plane::Shmem => {
-            let mounts = view::ranked_tmpfs(snap);
-            if let Some(_m) = mounts.get(sel) {
-                // Файлы tmpfs покажем отдельно: без списка файла удалять нечего.
-                None
-            } else {
-                let seg = snap.owners.sysv.get(sel - mounts.len())?;
-                Some(Action::RemoveShm { shmid: seg.shmid })
-            }
+        // Ряд плоскости tmpfs адресует не индекс в списке маунтов, а узел дерева:
+        // только ряд знает, каталог под курсором или файл, и через чей
+        // `/proc/<pid>/root` туда идти. Соответствие ряда цели считает `du_step` —
+        // рядом с тем местом, где ряд построен, поэтому порядок не разъедется.
+        Plane::Shmem => None,
+    }
+}
+
+/// Ступень над рядом обходчика tmpfs (`view::DuRow`).
+///
+/// Ряд и цель рождаются в одном проходе (`view::du_table`), поэтому `c` физически не
+/// может удалить файл, которого под курсором нет. Идентичность узла ряд тоже несёт:
+/// снятая позже `dev:ino` — отказ, а не удалённый вслепую чужой файл.
+pub fn du_step(at: du::Place, row: &view::DuRow, key: char) -> Result<Action, String> {
+    match row {
+        view::DuRow::File { inner, stable, .. }
+        | view::DuRow::Leaf { inner, stable, .. } => match key {
+            'c' => Ok(Action::RemoveTmpfsFile {
+                at,
+                path: inner.clone(),
+                want: Some(*stable),
+            }),
+            _ => Err(format!(
+                "{inner}: у узла одна ступень — `c` удалить, `{key}` здесь нет"
+            )),
+        },
+        view::DuRow::Dir { inner, stable, .. } => match key {
+            'c' => Ok(Action::RemoveTmpfsTree {
+                at,
+                path: inner.clone(),
+                want: Some(*stable),
+            }),
+            _ => Err(format!(
+                "{inner}: каталог снимается целиком по `c`; `{key}` здесь нет"
+            )),
+        },
+        view::DuRow::Shm { shmid } => match key {
+            'c' => Ok(Action::RemoveShm { shmid: *shmid }),
+            _ => Err(format!("сегмент #{shmid}: одна ступень — `c` снять")),
+        },
+        view::DuRow::Fs { mountpoint } => Err(format!(
+            "{mountpoint}: точка монтирования файлов не трогает; бить можно по узлу под ней (`Enter`)"
+        )),
+        view::DuRow::Up => Err(".. — это путь наверх, а не цель: ждём конкретный узел".into()),
+        view::DuRow::Here { path } => Err(format!(
+            "{path}: это место, где мы стои́м; удаляют узлы под ним, а не строку-заголовок"
+        )),
+        view::DuRow::Note(_) => {
+            Err("служебная строка: она объясняет список, действий над ней нет".into())
         }
     }
 }
 
-/// Ступень над рядом окна домена (`view::InsideRow`).
+/// Ступень над рядом процессов окна домена (`view::InsideRow`).
 ///
-/// Ряд окна адресован тем же, что ряд плоскости: задачей — **нашим** номером (
-/// внутренний pid цели сигналу не годится), файлом tmpfs — путём внутри чужого
-/// namespace через `/proc/<through>/root`. Точка монтирования и служебный ряд цели не
-/// имеют: маунт не чистят, чистят его файлы.
-///
-/// `through` — участник домена, через чей `/proc/<pid>/root` идёт unlink; выбирается
-/// не нами (см. `Window::carrier`), потому что собственный pid защищён от удара, а
-/// взгляд на дерево у всех участников mount namespace один и тот же.
-pub fn inside_step(through: u32, row: &view::InsideRow, key: char) -> Result<Action, String> {
+/// Ряд окна адресован тем же, что ряд плоскости: задачей — **нашим** номером
+/// (внутренний pid цели сигналу не годится). Файлы tmpfs живут другим рядом —
+/// обходчиком (`du_step`), потому что только он знает, каталог это или файл, и через
+/// чей `/proc/<pid>/root` до него идти; процессам окна носитель не нужен.
+pub fn inside_step(row: &view::InsideRow, key: char) -> Result<Action, String> {
     match row {
         view::InsideRow::Pid(pid) => match key {
             'c' => Ok(Action::Kill { pid: *pid }),
@@ -360,28 +424,6 @@ pub fn inside_step(through: u32, row: &view::InsideRow, key: char) -> Result<Act
                 "процесс {pid}: у него ступени `s`, `o`, `p`, `c`, а не `{key}`"
             )),
         },
-        view::InsideRow::File {
-            mountpoint,
-            name,
-            path,
-            size_kb,
-        } => match key {
-            // Не-файл (каталог, сокет, dev-узел) удалять нечего: отказываем здесь, а
-            // не доверяем ядру объяснять это после unlink.
-            'c' if size_kb.is_some() => Ok(Action::RemoveTmpfsFile {
-                through_pid: through,
-                path: path.clone(),
-            }),
-            'c' => Err(format!(
-                "{mountpoint}/{name}: размер не прочитан — это каталог или особый файл, а не файл"
-            )),
-            _ => Err(format!(
-                "{mountpoint}/{name}: у файла одна ступень — `c` удалить, `{key}` здесь нет"
-            )),
-        },
-        view::InsideRow::Mount { mountpoint } => Err(format!(
-            "{mountpoint}: точка монтирования файлов не трогает; бить можно по файлу под ней"
-        )),
         view::InsideRow::Note => {
             Err("служебная строка: она объясняет список, действий над ней нет".into())
         }
@@ -612,6 +654,37 @@ pub fn check_tmpfs_target(path: &str, roots: &[String]) -> Result<PathBuf, Denie
     }
 }
 
+/// Отчёт об удалении в одну строку: снятое, освобождённое и каждое имя, которое не
+/// снялось, — со своей причиной. «ok» без имён было бы обещанием, а не отчётом.
+fn du_report(d: du::Deletion) -> String {
+    if let Some(e) = &d.err {
+        return format!("отказ: {e}");
+    }
+    let mut s = format!(
+        "ok: снято файлов {} каталогов {}, освобождено {}",
+        d.files,
+        d.dirs,
+        view::hum_u(d.freed_kb)
+    );
+    for (kind, items) in [("не снялось", &d.failed), ("оставлено", &d.skipped)] {
+        for (name, why) in items.iter().take(4) {
+            s.push_str(&format!(" · {kind} {name}: {why}"));
+        }
+        if items.len() > 4 {
+            s.push_str(&format!(" · …ещё {}", items.len() - 4));
+        }
+    }
+    s
+}
+
+/// Приписка к описанию действия: через чей `/proc/<pid>/root` пойдём.
+fn place_via(at: du::Place) -> String {
+    match at.carrier() {
+        Some(pid) => format!("(через pid {pid}) "),
+        None => String::new(),
+    }
+}
+
 /// Путь действия над cgroup обязан лежать внутри иерархии cgroup2.
 ///
 /// Без этой проверки `--act cgroup:/etc/passwd` открыл бы `/etc/passwd` и записал
@@ -762,12 +835,14 @@ impl Engine {
                 self.guard.check(*pid)?;
                 self.check_identity(*pid)
             }
-            Action::RemoveTmpfsFile { through_pid, path } => {
-                self.guard.check(*through_pid)?;
-                self.check_identity(*through_pid)?;
+            Action::RemoveTmpfsFile { at, path, .. } | Action::RemoveTmpfsTree { at, path, .. } => {
                 let mut roots = self.roots.clone();
-                roots.extend(tmpfs_roots_through(*through_pid));
-                check_tmpfs_target(path, &roots).map(|_| ())
+                if let Some(pid) = at.carrier() {
+                    self.guard.check(pid)?;
+                    self.check_identity(pid)?;
+                    roots.extend(tmpfs_roots_through(pid));
+                }
+                check_tmpfs_target(&at.outer(path), &roots).map(|_| ())
             }
             Action::RemoveShm { .. } => Ok(()),
             // Входим в тот же процесс, что показали: проверка на переиспользование
@@ -843,11 +918,11 @@ impl Engine {
             Action::Chill { pid } => madvise_pid(*pid, libc::MADV_COLD, "MADV_COLD"),
             Action::Pageout { pid } => madvise_pid(*pid, libc::MADV_PAGEOUT, "MADV_PAGEOUT"),
             Action::ReapGhosts { pid } => reap_ghosts(*pid),
-            Action::RemoveTmpfsFile { through_pid, path } => {
-                match std::fs::remove_file(format!("/proc/{through_pid}/root{path}")) {
-                    Ok(()) => "ok".into(),
-                    Err(e) => errno_of(&e),
-                }
+            Action::RemoveTmpfsFile { at, path, want } => {
+                du_report(du::remove(*at, path, *want, du::Target::File))
+            }
+            Action::RemoveTmpfsTree { at, path, want } => {
+                du_report(du::remove(*at, path, *want, du::Target::Tree))
             }
             Action::RemoveShm { shmid } => shm_rmid(*shmid),
             Action::Enter { pid } => crate::enter::enter(*pid).summary(),

@@ -9,15 +9,7 @@ msgstr ""
 "X-Generator: examples/pot-extract.rs\n"
 
 #: src/view.rs
-msgid "      · …показаны крупнейшие {}, всего {} — список обрезали мы"
-msgstr ""
-
-#: src/view.rs
 msgid "  ↳ anon {} + file {} (из них shmem {}) + slab {} — всё это уже включает детей"
-msgstr ""
-
-#: src/view.rs
-msgid "  ↳ nattch={}, создал pid {}; shm_segsz ≠ занятая RAM (учтены только страницы)"
 msgstr ""
 
 #: src/view.rs
@@ -61,6 +53,18 @@ msgid "/proc/sysvipc/shm недоступен"
 msgstr ""
 
 #: src/view.rs
+msgid "Enter войти · Backspace наверх · c удалить · e переснять"
+msgstr ""
+
+#: src/view.rs
+msgid "Enter — войти в дерево; удаляем файлы, а не filesystem целиком"
+msgstr ""
+
+#: src/view.rs
+msgid "Enter — наверх; там курсор встанет туда же, где стоял"
+msgstr ""
+
+#: src/view.rs
 msgid "MemAvailable {} (оценка ядра) | Shmem {} — несбрасываем, это не «buff/cache»"
 msgstr ""
 
@@ -77,7 +81,7 @@ msgid "PSS-разрез по доменам (не слагаемое балан�
 msgstr ""
 
 #: src/view.rs
-msgid "RAM тут держать нечему"
+msgid "e — переснять"
 msgstr ""
 
 #: src/control.rs
@@ -97,7 +101,11 @@ msgid "read-only: kill/лимиты недоступны"
 msgstr ""
 
 #: src/view.rs
-msgid "tmpfs {} — занято {} из {}"
+msgid "tmpfs внутри домена"
+msgstr ""
+
+#: src/view.rs
+msgid "tmpfs внутри домена: {}"
 msgstr ""
 
 #: src/view.rs
@@ -113,12 +121,32 @@ msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
 msgstr ""
 
 #: src/view.rs
-msgid "volatile-маунтов {} · ни один не поддаётся замеру"
+msgid "{} proc · {} — оценка по процессам, измерить такой cgroup нечем"
 msgstr ""
 
 #: src/view.rs
-msgid "{} proc · {} — оценка по процессам, измерить такой cgroup нечем"
-msgstr ""
+msgid[0] "{} вложенное монтирование другой filesystem'ы не считалось и не удаляется"
+msgid[1] "{} вложенных монтирования другой filesystem'ы не считалось и не удаляется"
+msgid[2] "{} вложенных монтирований другой filesystem'ы не считалось и не удаляется"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+
+#: src/view.rs
+msgid[0] "{} запись"
+msgid[1] "{} записи"
+msgid[2] "{} записей"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+
+#: src/view.rs
+msgid[0] "{} каталог недоступен — его содержимое в сумму не вошло"
+msgid[1] "{} каталога недоступно — их содержимое в сумму не вошло"
+msgid[2] "{} каталогов недоступно — их содержимое в сумму не вошло"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
 
 #: src/view.rs
 msgid "{}домен {} процессов · лидер pid {} ({}) · uid {}"
@@ -141,6 +169,18 @@ msgid "без него slab_detail пуст"
 msgstr ""
 
 #: src/view.rs
+msgid "бюджет обхода {} узлов исчерпан — суммы ниже по дереву указаны как «не меньше» и список неполон"
+msgstr ""
+
+#: src/view.rs
+msgid "в RAM — занятые блоки; длина — размер файла. Дырявый или выгруженный файл держит 0 при немалой длине"
+msgstr ""
+
+#: src/view.rs
+msgid "в каталоге нет записей"
+msgstr ""
+
+#: src/view.rs
 msgid "вложенность pid namespace {}: задача сидит глубже одного уровня"
 msgstr ""
 
@@ -153,6 +193,10 @@ msgid "возможность"
 msgstr ""
 
 #: src/view.rs
+msgid "всего"
+msgstr ""
+
+#: src/view.rs
 msgid "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок"
 msgstr ""
 
@@ -161,7 +205,19 @@ msgid "да"
 msgstr ""
 
 #: src/view.rs
+msgid "дерево не снято"
+msgstr ""
+
+#: src/view.rs
+msgid "дерево переснимается по e"
+msgstr ""
+
+#: src/view.rs
 msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел"
+msgstr ""
+
+#: src/view.rs
+msgid "деревья этих tmpfs — на вкладке «tmpfs внутри домена» (`Tab`): занято по узлам, удаление с того же ряда"
 msgstr ""
 
 #: src/view.rs
@@ -170,6 +226,10 @@ msgstr ""
 
 #: src/view.rs
 msgid "держит {} — PSS участников плюс RAM его tmpfs; shmem посчитан дважды, поэтому и это не слагаемое баланса"
+msgstr ""
+
+#: src/view.rs
+msgid "длина"
 msgstr ""
 
 #: src/view.rs
@@ -186,6 +246,10 @@ msgstr ""
 
 #: src/view.rs
 msgid "занято"
+msgstr ""
+
+#: src/view.rs
+msgid "занято: statvfs не дал — это не ноль"
 msgstr ""
 
 #: src/view.rs
@@ -209,11 +273,11 @@ msgid "использовано"
 msgstr ""
 
 #: src/view.rs
-msgid "источник"
+msgid "кандидат в unaccounted"
 msgstr ""
 
 #: src/view.rs
-msgid "кандидат в unaccounted"
+msgid "каталог: c удалит его целиком со содержимым — обход при удалении идёт заново, и если дерево не влезает в бюджет, удаление отказывается словами"
 msgstr ""
 
 #: src/view.rs
@@ -222,6 +286,10 @@ msgstr ""
 
 #: src/view.rs
 msgid "компонент"
+msgstr ""
+
+#: src/view.rs
+msgid "корень его mount namespace читается не целиком"
 msgstr ""
 
 #: src/view.rs
@@ -234,6 +302,14 @@ msgstr ""
 
 #: src/view.rs
 msgid "мягкие ступени o/p открыты"
+msgstr ""
+
+#: src/view.rs
+msgid "наверх"
+msgstr ""
+
+#: src/tui.rs
+msgid "наверх: {}"
 msgstr ""
 
 #: src/control.rs
@@ -249,7 +325,7 @@ msgid "не измерено"
 msgstr ""
 
 #: src/view.rs
-msgid "не показаны отдельно: память учтена один раз"
+msgid "не прочитано"
 msgstr ""
 
 #: src/view.rs
@@ -265,6 +341,10 @@ msgid "нет данных"
 msgstr ""
 
 #: src/view.rs
+msgid "ни одной volatile-ФС: в RAM хранится только SysV shm"
+msgstr ""
+
+#: src/view.rs
 msgid "нужен CAP_SYS_NICE в init user namespace"
 msgstr ""
 
@@ -273,11 +353,27 @@ msgid "обновление только по r"
 msgstr ""
 
 #: src/view.rs
+msgid "обход срезан"
+msgstr ""
+
+#: src/view.rs
 msgid "ограничений нет"
 msgstr ""
 
 #: src/view.rs
+msgid "одна tmpfs в двух точках — одна память; строка одна, и сумма от этого не меняется"
+msgstr ""
+
+#: src/view.rs
 msgid "освобождена"
+msgstr ""
+
+#: src/view.rs
+msgid "особый файл: удаляется сам узел, куда он ведёт — не трогаем"
+msgstr ""
+
+#: src/view.rs
+msgid "отказ"
 msgstr ""
 
 #: src/view.rs
@@ -301,10 +397,6 @@ msgid "поддерево {} · своё {} · depth {}"
 msgstr ""
 
 #: src/view.rs
-msgid "показаны крупнейшие {} из {}: список обрезали мы, а не ядро"
-msgstr ""
-
-#: src/view.rs
 msgid "посчитано"
 msgstr ""
 
@@ -325,11 +417,23 @@ msgid "процессы рисуют себе `{}` — путь от корня 
 msgstr ""
 
 #: src/view.rs
-msgid "размер/ ceiling"
+msgid "пусто"
+msgstr ""
+
+#: src/view.rs
+msgid "путь наружу"
 msgstr ""
 
 #: src/view.rs
 msgid "разных ФС {} · {} точек повторяют их — память учтена один раз"
+msgstr ""
+
+#: src/view.rs
+msgid "ряд называет место, где мы сейчас: удаляют узлы под ним, сама строка не удаляется"
+msgstr ""
+
+#: src/view.rs
+msgid "ряды окна ведут в чужую mount namespace"
 msgstr ""
 
 #: src/view.rs
@@ -345,7 +449,7 @@ msgid "слагаемое модели: входит в «посчитано»"
 msgstr ""
 
 #: src/view.rs
-msgid "см. подробности по маунту"
+msgid "служебная строка: удалять нечего"
 msgstr ""
 
 #: src/view.rs
@@ -353,7 +457,11 @@ msgid "совпадает с нашим"
 msgstr ""
 
 #: src/view.rs
-msgid "список обрезали мы"
+msgid "список filesystem'ов"
+msgstr ""
+
+#: src/view.rs
+msgid "список не прочитан"
 msgstr ""
 
 #: src/view.rs
@@ -361,7 +469,39 @@ msgid "срез: пересекается с другими строками, в
 msgstr ""
 
 #: src/view.rs
+msgid "сумма «не меньше»: обход был срезан бюджетом или внутрь чего-то не пустили"
+msgstr ""
+
+#: src/view.rs
+msgid "сумма верхнего уровня больше занятого сейчас: дерево старше измерения — e переснимет его"
+msgstr ""
+
+#: src/view.rs
+msgid "сумма расходится с filesystem'ой"
+msgstr ""
+
+#: src/view.rs
+msgid "та же ФС в других точках"
+msgstr ""
+
+#: src/view.rs
+msgid "те же данные смонтированы здесь"
+msgstr ""
+
+#: src/view.rs
+msgid "то же дерево, та же RAM — путь просто виден через /proc/<pid>/root"
+msgstr ""
+
+#: src/view.rs
 msgid "убийство невидимых в /proc"
+msgstr ""
+
+#: src/view.rs
+msgid "удаляем по пути"
+msgstr ""
+
+#: src/view.rs
+msgid "удалять файлы tmpfs отсюда — путь через /proc/<pid>/root: то же самое дерево, тот же RAM"
 msgstr ""
 
 #: src/view.rs
@@ -381,7 +521,11 @@ msgid "участники: {} прочитано, {} — ни одного вн�
 msgstr ""
 
 #: src/view.rs
-msgid "это не «внутри чисто»"
+msgid "чужая ФС — не наша RAM и не наша ответственность"
+msgstr ""
+
+#: src/view.rs
+msgid "чужие ФС"
 msgstr ""
 
 #: src/tui.rs

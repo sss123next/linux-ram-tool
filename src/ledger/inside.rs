@@ -55,7 +55,8 @@ pub struct InnerMount {
     pub volatile: bool,
 }
 
-/// tmpfs внутри чужого namespace: измерение + содержимое верхнего уровня.
+/// tmpfs внутри чужого namespace: идентичность, измерение и причина, по которой
+/// дерево может не открыться. Сами файлы показывает общий обходчик `du::Browser`.
 #[derive(Debug, Clone, Serialize)]
 pub struct InnerTmpfs {
     pub mountpoint: String,
@@ -70,13 +71,9 @@ pub struct InnerTmpfs {
     /// Занято/всего в КиБ. `None` — `statvfs` не дал: путь есть, цифр нет.
     pub used_kb: Option<u64>,
     pub total_kb: Option<u64>,
-    /// Крупнейшие файлы верхнего уровня, КиБ; `None` размер — это не файл.
-    pub files: Vec<(String, Option<u64>)>,
-    /// Файлов больше, чем показано: обрезать список решили мы, и обязаны сказать.
-    pub truncated: bool,
-    /// Записей в каталоге, если каталог прочитан.
-    pub entries: Option<usize>,
-    /// Почему содержимого не видно (`None` = видно).
+    /// Почему дерево не откроется (`None` = откроется). Плоского списка файлов здесь
+    /// больше нет: вторая копия содержимого имела бы право разойтись с тем, что
+    /// снимает общий обходчик, и удалению уходили бы не те байты.
     pub unreadable: Option<String>,
 }
 
@@ -101,14 +98,6 @@ pub struct Inside {
     /// Сколько участников домена мы вообще попробовали прочитать.
     pub probed: usize,
 }
-
-// Файл верхнего уровня: имя и размер в КиБ. `None` размера — это не файл
-// (каталог, сокет, dev-узел), а не «пустой файл».
-pub type Files = Vec<(String, Option<u64>)>;
-
-/// Сколько файлов tmpfs показывать на маунт: чужое дерево в интерфейсе обходить
-/// дорого, а «показаны крупнейшие N из M» честнее молчаливого обрезания.
-pub const MAX_FILES: usize = 12;
 
 /// Разбор поля `NStgid:` — цепочка номеров **от начального namespace к внутреннему**
 /// (proc(5): «the first field is the PID in the namespace initially seen», то есть
@@ -187,7 +176,7 @@ fn unescape_octal(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn errno_of(e: &std::io::Error) -> String {
+pub(crate) fn errno_of(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(code) => format!("{} ({})", e, errno_name(code)),
         None => e.to_string(),
@@ -284,28 +273,14 @@ pub fn statvfs_kb(path: &str) -> Option<(u64, u64)> {
     Some((total.saturating_sub(free), total))
 }
 
-/// Содержимое верхнего уровня каталога внутри чужого tmpfs: записи отсортированы по
-/// размеру, каталоги и прочее идут без размера — размер не-файла это не «ноль».
-pub fn list_dir(path: &str) -> Result<(Files, usize), String> {
-    let mut files = Vec::new();
-    let mut n = 0usize;
-    let rd = std::fs::read_dir(path).map_err(|e| errno_of(&e))?;
-    for entry in rd.flatten() {
-        n += 1;
-        let size = entry.metadata().ok().and_then(|m| {
-            m.is_file()
-                // КиБ с округлением вверх: файл в 1 байт занимает страницу, и 0 тут
-                // означал бы «пусто», которого нет.
-                .then(|| m.len().div_ceil(1024))
-        });
-        files.push((entry.file_name().to_string_lossy().into_owned(), size));
-    }
-    files.sort_by(|a, b| {
-        b.1.unwrap_or(0)
-            .cmp(&a.1.unwrap_or(0))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    Ok((files, n))
+/// Открывается ли каталог вообще: одна `opendir`, без обхода. Содержимое снимает
+/// общий обходчик (`du::Browser`), и здесь нужна ровно та же причина отказа, а не
+/// её плоская вторая копия, которая обязана иногда расходиться с оригиналом.
+fn dir_error(path: &str) -> Option<String> {
+    std::fs::read_dir(path)
+        .map(|_| ())
+        .err()
+        .map(|e| errno_of(&e))
 }
 
 /// Разные `major:minor` — разные tmpfs; одинаковые — **одна и та же память** в
@@ -363,7 +338,8 @@ pub fn volatile_footprint(leader: u32) -> Result<VolatileFootprint, String> {
     Ok(out)
 }
 
-/// Полная картина домена: участники, маунты, tmpfs с измерением и содержимым.
+/// Полная картина домена: участники, маунты, tmpfs с измерением (дерево — на
+/// вкладке окна, его снимает `du::Browser`).
 pub fn inspect(
     leader: u32,
     members: &[u32],
@@ -382,15 +358,10 @@ pub fn inspect(
         let via = format!("/proc/{leader}/root{}", m.mountpoint);
         let (used_kb, total_kb) =
             statvfs_kb(&via).map_or((None, None), |(u, t)| (Some(u), Some(t)));
-        let (mut files, entries, unreadable) = match list_dir(&via) {
-            Ok((f, n)) => (f, Some(n), None),
-            Err(e) => {
-                root_err = Some(e.clone());
-                (Vec::new(), None, Some(e))
-            }
-        };
-        let truncated = files.len() > MAX_FILES;
-        files.truncate(MAX_FILES);
+        let unreadable = dir_error(&via);
+        if let Some(e) = &unreadable {
+            root_err = Some(e.clone());
+        }
         tmpfs.push(InnerTmpfs {
             mountpoint: m.mountpoint,
             dev: m.dev,
@@ -398,9 +369,6 @@ pub fn inspect(
             via,
             used_kb,
             total_kb,
-            files,
-            truncated,
-            entries,
             unreadable,
         });
     }
@@ -515,18 +483,15 @@ mod tests {
     }
 
     #[test]
-    fn test_dir_listing_ranks_by_size_and_names_its_refusal() {
+    fn test_openable_dir_is_distinguished_from_an_unreadable_one() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("big"), vec![7u8; 4096]).unwrap();
-        std::fs::write(dir.path().join("small"), b"x").unwrap();
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-        let (files, n) = list_dir(&dir.path().to_string_lossy()).unwrap();
-        assert_eq!(n, 3, "подкаталог — тоже запись каталога");
-        assert_eq!(files[0].0, "big");
-        assert_eq!(files[0].1, Some(4), "4 КиБ");
-        assert_eq!(files[1].1, Some(1), "1 байт — это 1 КиБ, а не 0");
-        assert_eq!(files[2].1, None, "каталог — не файл, размера нет");
-        let e = list_dir("/proc/1/root/no-such-dir-here").unwrap_err();
+        assert_eq!(
+            dir_error(&dir.path().to_string_lossy()),
+            None,
+            "открытый каталог — это «дерево будет», а не «дерево пустое»"
+        );
+        let e = dir_error("/proc/1/root/no-such-dir-here").expect("такого пути нет");
         assert!(e.contains("ENOENT"), "отказ обязан быть назван кодом: {e}");
     }
 

@@ -25,7 +25,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 
 use crate::control::{self, Engine, Journal, Pending};
-use crate::ledger::Snapshot;
+use crate::ledger::{du, Snapshot};
 use crate::theme::{Theme, ThemeName, Tone};
 use crate::view::{self, Toned};
 
@@ -62,7 +62,8 @@ impl Plane {
         match self {
             Plane::Processes => "s стоп · o остудить · p выгрузить",
             Plane::Cgroup => "f заморозить · h потолок · x сжать · v вид · o свернуть",
-            Plane::Balance | Plane::Ns | Plane::Shmem | Plane::Caps => "",
+            Plane::Shmem => view::du_steps(),
+            Plane::Balance | Plane::Ns | Plane::Caps => "",
         }
     }
 
@@ -126,6 +127,12 @@ pub struct App {
     /// просмотра: данные окна — в `inside`, один и тот же замер на окно и на
     /// drill-down плоскости. `None` — окна нет.
     pub win: Option<Window>,
+    /// Браузер деревьев tmpfs **нашей** mount namespace — то, что показывает
+    /// плоскость `tmpfs+shm`, когда открыта. Живёт в `App`, а не в плоскости, потому
+    /// что переходы между плоскостями не обязаны сбрасывать путь: пользователь
+    /// вернётся туда, где был, а курсор при смене плоскости возвращается в 0 (см.
+    /// `set_plane`) и в деревне тоже.
+    pub du: du::Browser,
     pub theme: Theme,
     /// Активный язык — зеркало [`crate::i18n`] в состоянии `App`. Язык живёт в
     /// глобальном состоянии процесса, но подпись кадра обязана быть функцией
@@ -149,7 +156,11 @@ pub struct App {
 /// подсвеченной строке. `back` — курсор плоскости, который окно загораживает; при
 /// закрытии он возвращается, иначе каждый glance бросал бы пользователя в начало
 /// списка доменов.
-#[derive(Debug, Clone)]
+///
+/// `Clone` здесь нет намеренно: браузер содержит курсор и результат обхода, и копия
+/// окна означала бы две ветки одного дерева с разными курсорами — ровно та гонка,
+/// из-за которой ряд и адресат разъезжаются.
+#[derive(Debug)]
 pub struct Window {
     pub leader: u32,
     pub name: String,
@@ -157,6 +168,9 @@ pub struct Window {
     pub own_pid_ns: bool,
     pub tab: view::InsideTab,
     pub back: usize,
+    /// Дерево tmpfs **внутри** домена — тот же браузер, что и на плоскости `tmpfs`,
+    /// только с адресом через `/proc/<carrier>/root`. `None` — ещё не открывали.
+    pub du: Option<du::Browser>,
 }
 
 impl Window {
@@ -210,6 +224,7 @@ impl App {
             cgroups: view::Tree::default(),
             inside: None,
             win: None,
+            du: du::Browser::new(du::Place::Ours),
             theme,
             lang: crate::i18n::code(),
             cadence: Cadence::default(),
@@ -223,6 +238,202 @@ impl App {
     pub fn say(&mut self, text: impl Into<String>, tone: Tone) {
         self.status = text.into();
         self.status_tone = tone;
+    }
+
+    // -------------------------------------------------------------- браузер --
+    //
+    // Дерево tmpfs на экране одно: либо на плоскости `tmpfs+shm`, либо на вкладке
+    // «tmpfs внутри домена». Курсор у браузера свой (он переживает вход и выход),
+    // но `sel` по-прежнему задаёт активный ряд, а ряды и адресаты выдаёт один
+    // проход `view::du_table` — поэтому `c` не способен попасть не на ту строку.
+
+    /// Какой браузер сейчас на экране; `None` — экран показывает не дерево.
+    pub fn du_shown(&self) -> Option<&du::Browser> {
+        if let Some(w) = self.win.as_ref() {
+            return match (w.tab, w.du.as_ref()) {
+                (view::InsideTab::Tmpfs, Some(b)) => Some(b),
+                _ => None,
+            };
+        }
+        (self.plane == Plane::Shmem).then_some(&self.du)
+    }
+
+    /// То же для записи.
+    fn du_shown_mut(&mut self) -> Option<&mut du::Browser> {
+        if let Some(w) = self.win.as_mut() {
+            return match (w.tab, w.du.as_mut()) {
+                (view::InsideTab::Tmpfs, Some(b)) => Some(b),
+                _ => None,
+            };
+        }
+        if self.plane == Plane::Shmem {
+            Some(&mut self.du)
+        } else {
+            None
+        }
+    }
+
+    /// Ряды дерева, если оно на экране. Их порядок = порядок адресатов.
+    pub fn du_rows(&self) -> Option<Vec<view::DuRow>> {
+        self.du_shown().map(|b| view::du_table(b, &self.snap).rows)
+    }
+
+    /// Подсвеченный ряд дерева.
+    pub fn du_row(&self) -> Option<view::DuRow> {
+        self.du_rows()?.into_iter().nth(self.sel)
+    }
+
+    /// Вкладка tmpfs без снятого списка filesystem'ов — снять его сейчас, на
+    /// нажатии. В каждый кадр этого делать нельзя: дёшево только `refresh_roots`.
+    fn ensure_du_win(&mut self) {
+        let Some(w) = self.win.as_mut() else {
+            return;
+        };
+        if w.tab != view::InsideTab::Tmpfs {
+            return;
+        }
+        let carrier = w.carrier();
+        if !matches!(w.du.as_ref(), Some(b) if b.at.probe_pid() == carrier) {
+            w.du = Some(du::Browser::new(du::Place::Through(carrier)));
+        }
+    }
+
+    /// `Enter`: спуститься — в filesystem'у с верхнего уровня или в каталог. Отказ
+    /// звучит словами: курсор на файле и просьба «войти» — это неведение, а не
+    /// молчание.
+    pub fn du_enter(&mut self) {
+        let Some(row) = self.du_row() else {
+            self.say("на экране нет дерева tmpfs".to_owned(), Tone::Warn);
+            return;
+        };
+        let inner = match &row {
+            view::DuRow::Fs { mountpoint }
+            | view::DuRow::Dir {
+                inner: mountpoint, ..
+            } => mountpoint.clone(),
+            view::DuRow::Up => {
+                self.du_leave();
+                return;
+            }
+            // Ряд «где мы» — то, где мы уже стои́м: спуск по нему вёл бы в тот же
+            // каталог, а молчание читалось бы как сломанная клавиша.
+            view::DuRow::Here { path } => {
+                self.say(
+                    format!("{path}: мы уже здесь — вниз ведут узлы под заголовком"),
+                    Tone::Warn,
+                );
+                return;
+            }
+            // Служебный ряд не назван путём, но назван собой: отказ обязан назвать
+            // то, что человек видит в ряду, а не «?».
+            view::DuRow::Note(text) => {
+                self.say(
+                    format!("{text}: входить некуда — это не каталог"),
+                    Tone::Warn,
+                );
+                return;
+            }
+            other => {
+                self.say(
+                    format!(
+                        "{}: входить некуда — это не каталог",
+                        other.path().unwrap_or("?")
+                    ),
+                    Tone::Warn,
+                );
+                return;
+            }
+        };
+        self.pending = None;
+        let cursor = self.sel;
+        if let Some(b) = self.du_shown_mut() {
+            b.cursor = cursor;
+            b.enter(&inner);
+        }
+        let shown = self
+            .du_shown()
+            .and_then(|b| b.current())
+            .unwrap_or("")
+            .to_owned();
+        let err = self
+            .du_shown()
+            .and_then(|b| b.scan.as_ref())
+            .and_then(|s| s.err.clone());
+        self.sel = self.du_shown().map_or(0, |b| b.cursor);
+        self.viewport = 0;
+        let rows = self.selectable();
+        self.clamp_sel(rows);
+        match err {
+            // Переход уже случился: показываем причину на том пути, куда зашли, а
+            // не обещаем, что «не вошли» — экран-то показывает именно его.
+            Some(e) => self.say(format!("{shown}: {e}"), Tone::Bad),
+            None => self.say(format!("{shown} · рядов {rows}"), Tone::Muted),
+        }
+    }
+
+    /// `Backspace`/`h`: наверх — из дерева в список filesystem'ов.
+    pub fn du_leave(&mut self) {
+        let cursor = self.sel;
+        let mut moved = false;
+        let mut back = 0;
+        let mut where_ = String::new();
+        if let Some(b) = self.du_shown_mut() {
+            b.cursor = cursor;
+            if b.leave() {
+                moved = true;
+                back = b.cursor;
+                // Выше дерева — список filesystem'ов, а не путь. Соврать здесь
+                // «/» — и человек ищет корень не той ФС.
+                where_ = match b.current() {
+                    Some(p) => b.at.outer(p),
+                    None => crate::i18n::tr("список filesystem'ов").to_owned(),
+                };
+            }
+        }
+        if !moved {
+            self.say(
+                "выше некуда — это список filesystem'ов; окно закрывает Esc".to_owned(),
+                Tone::Muted,
+            );
+            return;
+        }
+        self.sel = back;
+        self.pending = None;
+        let rows = self.selectable();
+        self.clamp_sel(rows);
+        self.viewport = 0;
+        self.say(
+            crate::i18n::fill(crate::t!("наверх: {}"), &[&where_]),
+            Tone::Muted,
+        );
+    }
+
+    /// `e` на дереве: переснять текущий уровень. Обход живёт здесь, а не в кадре:
+    /// он стоит `read_dir`-ов и в каждый тик запускать его нельзя.
+    pub fn du_rescan(&mut self) {
+        let Some(at) = self
+            .du_shown()
+            .map(|b| b.at.outer(b.current().unwrap_or("/")))
+        else {
+            self.say("на экране нет дерева tmpfs".to_owned(), Tone::Warn);
+            return;
+        };
+        let cursor = self.sel;
+        if let Some(b) = self.du_shown_mut() {
+            b.cursor = cursor;
+            b.rescan();
+        }
+        self.pending = None;
+        let rows = self.selectable();
+        self.clamp_sel(rows);
+        match self
+            .du_shown()
+            .and_then(|b| b.scan.as_ref())
+            .and_then(|s| s.err.clone())
+        {
+            Some(e) => self.say(format!("{at}: {e}"), Tone::Bad),
+            None => self.say(format!("переснято {at} · рядов {rows}"), Tone::Muted),
+        }
     }
 
     /// `l` — язык интерфейса на лету, как `t` для темы: список замкнут
@@ -262,11 +473,17 @@ impl App {
 
     /// Drill-down: что известно про выделенную строку.
     pub fn detail_lines(&self) -> Vec<Toned> {
-        // Открытое окно имеет приоритет: оно загораживает плоскость, и подробности
-        // обязаны объяснять подсвеченный ряд окна, а не ряд под ним.
+        // Дерево tmpfs — на экране оно или нет, решают вкладка окна и плоскость;
+        // подробности обязаны объяснять подсвеченный ряд, а не ряд под ним.
+        if let Some(b) = self.du_shown() {
+            return match self.du_row() {
+                Some(row) => view::du_detail(b, &row),
+                None => vec![Toned::new("под курсором нет строки", Tone::Muted)],
+            };
+        }
         if let Some(row) = self.win_row() {
-            if let (Some(i), Some(w)) = (self.win_data(), self.win.as_ref()) {
-                return view::inside_row_detail(i, &row, w.carrier());
+            if let Some(i) = self.win_data() {
+                return view::inside_row_detail(i, &row);
             }
         }
         match self.plane {
@@ -276,7 +493,9 @@ impl App {
             Plane::Ns => {
                 view::ns_detail(&self.snap, self.sel, self.inside.as_ref().map(|(_, i)| i))
             }
-            Plane::Shmem => view::shmem_detail(&self.snap, self.sel),
+            // Досюда видно только пустой список filesystem'ов: объяснять нечего, и
+            // врать про «детали» несуществующей строки незачем.
+            Plane::Shmem => vec![Toned::new("под курсором нет строки", Tone::Muted)],
             Plane::Caps => view::cap_detail(&self.snap, self.sel),
         }
     }
@@ -292,11 +511,15 @@ impl App {
             .map(|(_, found)| found)
     }
 
-    /// Таблица вкладки открытого окна.
+    /// Таблица вкладки открытого окна. Вкладка tmpfs — не здесь: её рисует браузер
+    /// (`du_table_shown`), и ряды там другого типа.
     pub fn win_table(&self) -> Option<view::InsideTable> {
         let w = self.win.as_ref()?;
+        if w.tab != view::InsideTab::Pids {
+            return None;
+        }
         let found = self.win_data()?;
-        Some(view::inside_table(found, w.tab))
+        Some(view::inside_table(found))
     }
 
     /// Что адресует ряд под курсором окна (`None` — окна нет или курсор на служебном
@@ -305,12 +528,6 @@ impl App {
     pub fn win_row(&self) -> Option<view::InsideRow> {
         self.win_table()
             .and_then(|t| t.rows.into_iter().nth(self.sel))
-    }
-
-    /// Тот же ряд по индексу: тестам нужен ряд, а не только ряд под курсором.
-    #[cfg(test)]
-    fn win_row_at(&self, i: usize) -> Option<view::InsideRow> {
-        self.win_table().and_then(|t| t.rows.into_iter().nth(i))
     }
 
     /// Снимает содержимое домена: одна точка для `e` и для обновления, чтобы окно и
@@ -377,11 +594,13 @@ impl App {
                 .map(|w| w.tab)
                 .unwrap_or(view::InsideTab::Pids),
             back,
+            du: None,
         });
         // Ряды окна — другие ряды: курсор обязан остаться в них, а не в прежней
         // длине плоскости.
         self.sel = if same { self.sel } else { 0 };
         self.viewport = 0;
+        self.ensure_du_win();
         let rows = self.selectable();
         self.clamp_sel(rows);
     }
@@ -427,13 +646,17 @@ impl App {
         self.pending = None;
         self.sel = 0;
         self.viewport = 0;
+        self.ensure_du_win();
         let rows = self.selectable();
         self.clamp_sel(rows);
         if let Some(w) = &self.win {
-            self.say(
-                format!("вкладка: {} · снято по нажатию `e`", w.tab.title()),
-                Tone::Muted,
-            );
+            // На вкладке tmpfs `e` переснимает дерево, а не домен: сказать про `e`
+            // «снято по нажатию» здесь значило бы обещать не то, что делает клавиша.
+            let hint = match w.tab {
+                view::InsideTab::Pids => "снято по нажатию `e`".to_owned(),
+                view::InsideTab::Tmpfs => "filesystem'ы сняты, дерево — по Enter".to_owned(),
+            };
+            self.say(format!("вкладка: {} · {hint}", w.tab.title()), Tone::Muted);
         }
     }
 
@@ -466,11 +689,16 @@ impl App {
         }
     }
 
-    /// `c` на текущем ряду: цель окна — если окно открыто, иначе цель плоскости.
+    /// `c` на текущем ряду: дерево tmpfs — если оно на экране, иначе ряд окна,
+    /// иначе ряд плоскости.
     fn confirm_target(&self) -> Option<Result<control::Action, String>> {
-        if let Some(w) = self.win.as_ref() {
+        if let Some(b) = self.du_shown() {
+            let row = self.du_row()?;
+            return Some(control::du_step(b.at, &row, 'c'));
+        }
+        if self.win.is_some() {
             let row = self.win_row()?;
-            return Some(control::inside_step(w.carrier(), &row, 'c'));
+            return Some(control::inside_step(&row, 'c'));
         }
         control::target_for(&self.snap, self.plane, self.sel, &self.cgroups).map(Ok)
     }
@@ -481,9 +709,15 @@ impl App {
             KeyCode::Char(k) => k,
             _ => return None,
         };
-        if let Some(w) = self.win.as_ref() {
+        // На дереве tmpfs мягких ступеней нет ни у чего, и ряд обязан сказать это
+        // словами: проглотить `s` молча — значит соврать, будто клавиша не здешняя.
+        if let Some(b) = self.du_shown() {
+            let row = self.du_row()?;
+            return Some(control::du_step(b.at, &row, key));
+        }
+        if self.win.is_some() {
             let row = self.win_row()?;
-            return Some(control::inside_step(w.carrier(), &row, key));
+            return Some(control::inside_step(&row, key));
         }
         match (code, self.plane) {
             (KeyCode::Char('s'), Plane::Processes) => {
@@ -546,6 +780,24 @@ impl App {
         if let Some(w) = &self.win {
             let _ = writeln!(s, "\u{1}win={} {}\u{1}tab={:?}", w.leader, w.name, w.tab);
         }
+        // Дерево tmpfs — часть картины: путь, курсор и пометки о неполноте. Без них
+        // вход в каталог или отказ в нём имели бы подпись прежнего экрана, и кадр не
+        // вышел бы вовсе.
+        if let Some(b) = self.du_shown() {
+            let scan = b.scan.as_ref();
+            let _ = writeln!(
+                s,
+                "\u{1}du={}\u{2}{}\u{2}{}\u{2}{}\u{2}{}\u{2}{}+{}\u{2}{}",
+                b.at.outer(b.current().unwrap_or("/")),
+                b.cursor,
+                scan.map_or("-", |s| if s.truncated { "trunc" } else { "ok" }),
+                scan.map_or("-", |s| if s.denied > 0 { "denied" } else { "-" }),
+                scan.and_then(|s| s.err.as_deref()).unwrap_or("-"),
+                b.roots.len(),
+                b.roots.iter().filter(|r| r.unreadable.is_some()).count(),
+                b.roots_err.as_deref().unwrap_or("-"),
+            );
+        }
         let g = self.grid();
         for line in row_lines(&g, (w as usize).saturating_sub(2)) {
             let _ = writeln!(s, "{line}");
@@ -579,31 +831,48 @@ impl App {
         // Снимок новый — «внутри» снято со старого: пусть лучше исчезнет, чем
         // висит под курсором, который теперь показывает другой мир.
         self.inside = None;
+        // Занятость filesystem'ов меняется без нашего участия: список ФС и его цифры
+        // — дешёвые, их переснимаем каждый тик. Деревья — только по `e`.
+        self.du.refresh_roots();
         // Открытое окно переживает обновление, только если домен в новом снимке жив и
         // это всё тот же лидер: окно переснимается, а не показывается по старым данным.
         let mut closed: Option<String> = None;
-        if let Some(w) = self.win.clone() {
+        if let Some(leader) = self.win.as_ref().map(|w| w.leader) {
             match self
                 .snap
                 .namespaces
                 .domains
                 .iter()
-                .find(|d| d.leader == w.leader)
+                .find(|d| d.leader == leader)
             {
                 Some(d) => {
-                    let mut w = w;
-                    w.members = d.pids.clone();
-                    w.own_pid_ns = d.ours;
-                    let found = self.probe(w.leader, &w.members, w.own_pid_ns);
-                    self.inside = Some((w.leader, found));
-                    self.win = Some(w);
+                    let members = d.pids.clone();
+                    let own_pid_ns = d.ours;
+                    let found = self.probe(leader, &members, own_pid_ns);
+                    self.inside = Some((leader, found));
+                    if let Some(w) = self.win.as_mut() {
+                        w.members = members;
+                        w.own_pid_ns = own_pid_ns;
+                        // Носитель уехал на другой pid — дерево снимается заново: путь
+                        // через `/proc/<прежний>/root` больше не обещает ту же mount
+                        // namespace, а показывать чужое дерево под своим заголовком
+                        // нельзя.
+                        let carrier = w.carrier();
+                        if !matches!(w.du.as_ref(), Some(b) if b.at.probe_pid() == carrier) {
+                            w.du = None;
+                        }
+                        if let Some(b) = w.du.as_mut() {
+                            b.refresh_roots();
+                        }
+                    }
                 }
                 None => {
                     self.win = None;
-                    closed = Some(format!("домен с лидером {} исчез", w.leader));
+                    closed = Some(format!("домен с лидером {leader} исчез"));
                 }
             }
         }
+        self.ensure_du_win();
         // Рядов стало другое число — и в окне, и на плоскости: курсор обязан остаться
         // в данных.
         let rows = self.selectable();
@@ -632,6 +901,16 @@ impl App {
         self.journal.push(out);
         if !self.dry_run {
             let _ = self.refresh();
+            // Снятый узел обязан исчезнуть с экрана сразу же: список, в котором он
+            // остался, врёт и про занятую RAM, и про то, что удалять дальше.
+            if matches!(
+                action,
+                control::Action::RemoveTmpfsFile { .. } | control::Action::RemoveTmpfsTree { .. }
+            ) {
+                if let Some(b) = self.du_shown_mut() {
+                    b.rescan();
+                }
+            }
         }
     }
 
@@ -641,12 +920,17 @@ impl App {
         if let Some(t) = self.win_table() {
             return t.grid;
         }
+        // Дерево tmpfs — общее для двух входов: вкладка окна и плоскость `tmpfs+shm`
+        // рисуются одной и той же конструкцией, поэтому и ряды у них означают одно.
+        if let Some(b) = self.du_shown() {
+            return view::du_table(b, &self.snap).grid;
+        }
         match self.plane {
             Plane::Balance => view::balance_grid(&self.snap),
             Plane::Processes => view::process_grid(&self.snap, self.limit),
             Plane::Cgroup => view::cgroup_grid(&self.snap, &self.cgroups),
             Plane::Ns => view::ns_grid(&self.snap, self.limit),
-            Plane::Shmem => view::shmem_grid(&self.snap),
+            Plane::Shmem => view::du_table(&self.du, &self.snap).grid,
             Plane::Caps => view::cap_grid(&self.snap),
         }
     }
@@ -664,6 +948,9 @@ impl App {
         if let Some(t) = self.win_table() {
             return t.rows.len();
         }
+        if let Some(b) = self.du_shown() {
+            return view::du_table(b, &self.snap).rows.len();
+        }
         match self.plane {
             Plane::Balance | Plane::Caps => self.grid().len(),
             Plane::Processes => view::ranked_processes(&self.snap).len().min(self.limit),
@@ -672,7 +959,7 @@ impl App {
                 view::plane_cgroups(&self.snap, &self.cgroups).len() + self.snap.blind_spots.len()
             }
             Plane::Ns => self.snap.namespaces.domains.len().min(self.limit),
-            Plane::Shmem => view::ranked_tmpfs(&self.snap).len() + self.snap.owners.sysv.len(),
+            Plane::Shmem => view::du_table(&self.du, &self.snap).rows.len(),
         }
     }
 
@@ -681,9 +968,14 @@ impl App {
         if rows == 0 {
             self.sel = 0;
             self.viewport = 0;
-            return;
+        } else {
+            self.sel = self.sel.min(rows - 1);
         }
-        self.sel = self.sel.min(rows - 1);
+        // Курсор браузера — то, что восстановится при подъёме; оставить его за
+        // границей означало бы вернуться на ряд, которого больше нет.
+        if let Some(b) = self.du_shown_mut() {
+            b.clamp(rows);
+        }
     }
 
     pub fn move_sel(&mut self, delta: isize, rows: usize) {
@@ -771,6 +1063,23 @@ impl App {
                 } else {
                     self.cycle_plane(true);
                 }
+                false
+            }
+            // Enter в дереве tmpfs — спуск, а не drill-down: ряд дерева уже назван
+            // своим путём, и «показать подробности» рядом с ним означало бы отдать
+            // клавишу, обещанную в подсказке, соседу.
+            KeyCode::Enter if self.du_shown().is_some() => {
+                self.du_enter();
+                false
+            }
+            // `Backspace`/`h` — выход из дерева в список filesystem'ов; `e` — переснять
+            // только его, не трогая общий снимок.
+            KeyCode::Backspace | KeyCode::Char('h') if self.du_shown().is_some() => {
+                self.du_leave();
+                false
+            }
+            KeyCode::Char('e') if self.du_shown().is_some() => {
+                self.du_rescan();
                 false
             }
             KeyCode::Char('i') | KeyCode::Enter => {
@@ -1820,7 +2129,14 @@ mod tests {
             "{procs}"
         );
         assert!(Plane::Cgroup.steps_hint().contains("сжать"));
-        for p in [Plane::Balance, Plane::Ns, Plane::Shmem, Plane::Caps] {
+        // У tmpfs ступени появились вместе с браузером: если подпись молчит, а
+        // клавиши работают — это та же ложь в другую сторону.
+        let shmem = Plane::Shmem.steps_hint();
+        assert!(
+            shmem.contains("удалить") && shmem.contains("переснять") && shmem.contains("наверх"),
+            "дерево обязано подписать свои клавиши: {shmem}"
+        );
+        for p in [Plane::Balance, Plane::Ns, Plane::Caps] {
             assert!(p.steps_hint().is_empty(), "у {p:?} ступеней нет");
         }
     }
@@ -2469,9 +2785,6 @@ mod tests {
                         via: "/proc/4242/root/dev/shm".into(),
                         used_kb: Some(4096),
                         total_kb: Some(65536),
-                        files: vec![("большой".into(), Some(3000)), ("каталог".into(), None)],
-                        truncated: false,
-                        entries: Some(2),
                         unreadable: None,
                     },
                     InnerTmpfs {
@@ -2481,9 +2794,6 @@ mod tests {
                         via: "/proc/4242/root/tmp/сборка".into(),
                         used_kb: None,
                         total_kb: None,
-                        files: vec![],
-                        truncated: false,
-                        entries: None,
                         unreadable: Some("EACCES (13)".into()),
                     },
                 ],
@@ -2499,6 +2809,7 @@ mod tests {
             own_pid_ns: false,
             tab: view::InsideTab::Pids,
             back: 0,
+            du: None,
         });
         a
     }
@@ -2587,52 +2898,165 @@ mod tests {
         );
         a.set_pending(None);
 
-        // Вкладка tmpfs: курсор идёт по дереву, бьёт только по файлам.
-        a.set_tab(1);
-        let rows: Vec<view::InsideRow> = (0..a.selectable())
-            .filter_map(|i| a.win_row_at(i))
-            .collect();
-        let file = rows
+        // Плоскость tmpfs: курсор идёт по дереву, и `c` берёт путь из ряда под
+        // курсором. Точка монтирования файлов не трогает — обязана отказать словами.
+        a.set_plane(Plane::Shmem);
+        if matches!(a.du_row(), Some(view::DuRow::Fs { .. })) {
+            a.sel = 0;
+            a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+            assert!(
+                a.pending.is_none() && a.status.contains("точка монтирования"),
+                "точка монтирования не бьётся и обязана объяснять почему: {}",
+                a.status
+            );
+        }
+        // Спуск: курсор обязан уехать в начало нового списка и остаться в нём.
+        a.du_enter();
+        assert_eq!(a.sel, 0, "спуск — новый список, курсор с нуля");
+        let rows = a.du_rows().expect("дерево обязано быть адресным");
+        let files: Vec<usize> = rows
             .iter()
-            .position(|r| matches!(r, view::InsideRow::File { name, .. } if name == "большой"))
-            .expect("обнаруженный файл обязан быть строкой, по которой можно бить");
-        a.sel = file;
-        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
-        match a.pending.clone() {
-            Some(Pending::Staged(control::Action::RemoveTmpfsFile {
-                through_pid,
-                ref path,
-            })) => {
-                assert_eq!(path, "/dev/shm/большой", "путь берётся из самой строки");
-                assert_eq!(through_pid, 4242, "носителем берётся процесс домена, не мы");
+            .enumerate()
+            .filter(|(_, r)| matches!(r, view::DuRow::File { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(&i) = files.first() {
+            a.sel = i;
+            a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+            match a.pending.clone() {
+                Some(Pending::Staged(control::Action::RemoveTmpfsFile { at, ref path, want })) => {
+                    assert!(at.carrier().is_none(), "свои tmpfs без носителя");
+                    assert_eq!(path, rows[i].path().unwrap(), "путь берётся из ряда");
+                    assert_eq!(
+                        want,
+                        rows[i].stable(),
+                        "курсор обязана быть идентичность ряда"
+                    );
+                }
+                other => panic!("c над файлом обязана взвести unlink: {other:?}"),
             }
-            other => panic!("c над файлом обязана взвести именно unlink: {other:?}"),
         }
         a.set_pending(None);
-        // Каталог (размера нет) — не файл: отказ, а не пустое действие.
-        let dir = rows
-            .iter()
-            .position(|r| matches!(r, view::InsideRow::File { name, .. } if name == "каталог"))
-            .unwrap();
-        a.sel = dir;
-        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
-        assert!(a.pending.is_none());
-        assert!(
-            a.status.contains("/dev/shm/каталог"),
-            "отказ обязан быть назван: {}",
-            a.status
-        );
-        // Точка монтирования и служебная строка — те же грабли.
+        // Служебная строка, путь наверх, ряд «где мы» и filesystem — не бьются ни
+        // при каких раскладах, и отказ обязан назвать место, а не сослаться на
+        // «служебность»: ряд «где мы» объясняет не список, а где мы стои́м.
+        for row in [
+            view::DuRow::Up,
+            view::DuRow::Note("…".into()),
+            view::DuRow::Fs {
+                mountpoint: "/tmp".into(),
+            },
+            view::DuRow::Here {
+                path: "/dev/shm/sub".into(),
+            },
+        ] {
+            let why = control::du_step(du::Place::Ours, &row, 'c')
+                .expect_err("не-узел не может быть целью");
+            assert!(!why.is_empty(), "отказ обязан быть назван: {row:?}");
+            if let view::DuRow::Here { path } = &row {
+                assert!(
+                    why.contains(path) && why.contains("место"),
+                    "ряд «где мы» обязан быть отвергнут по имени и по причине: {why}"
+                );
+            }
+        }
+    }
+
+    /// Подпись пути обязана соответствовать удару: «удаляем по пути» имеет право
+    /// стоять только над рядом, по которому `c` действительно даёт unlink. Ряд
+    /// filesystem'ы и ряд «где мы» называют место — обещать по ним удаление значит
+    /// врать ровно так же, как молчать.
+    #[test]
+    fn test_detail_calls_the_path_by_what_c_actually_does() {
+        let stable = du::Stable { dev: 5, ino: 7 };
+        for at in [du::Place::Ours, du::Place::Through(4242)] {
+            let b = du::Browser::new(at);
+            let rows = [
+                (
+                    view::DuRow::Fs {
+                        mountpoint: "/dev/shm".into(),
+                    },
+                    false,
+                ),
+                (
+                    view::DuRow::Here {
+                        path: "/dev/shm/sub".into(),
+                    },
+                    false,
+                ),
+                (view::DuRow::Up, false),
+                (view::DuRow::Note("…".into()), false),
+                (
+                    view::DuRow::Dir {
+                        inner: "/dev/shm/sub".into(),
+                        floor: false,
+                        stable,
+                    },
+                    true,
+                ),
+                (
+                    view::DuRow::File {
+                        inner: "/dev/shm/sub/x".into(),
+                        stable,
+                    },
+                    true,
+                ),
+                (
+                    view::DuRow::Leaf {
+                        inner: "/dev/shm/link".into(),
+                        kind: "символическая ссылка",
+                        stable,
+                    },
+                    true,
+                ),
+            ];
+            for (row, strikes) in rows {
+                let body: String = view::du_detail(&b, &row)
+                    .iter()
+                    .map(|t| t.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !strikes {
+                    assert!(
+                        !body.contains("удаляем по пути"),
+                        "{at:?}: ряд {row:?} обещает unlink, которого `c` по нему не даст:\n{body}"
+                    );
+                } else if at.carrier().is_some() {
+                    assert!(
+                        body.contains("удаляем по пути") && body.contains("/proc/4242/root"),
+                        "{at:?}: ряд узла обязан назвать путь наружу, по которому пойдёт unlink:\n{body}"
+                    );
+                }
+                if matches!(row, view::DuRow::Here { .. }) {
+                    assert!(
+                        body.contains("место, где мы"),
+                        "{at:?}: ряд «где мы» обязан быть объяснён местом, а не «служебностью»:\n{body}"
+                    );
+                }
+            }
+        }
+        // Служебный ряд чужого окна: `Enter` по нему обязан оставить человека на
+        // списке и назвать сам ряд — «?» вместо имени ничего бы не объяснил.
+        let mut a = window_app();
+        a.set_tab(1);
         a.sel = 0;
-        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        a.du_enter();
         assert!(
-            a.pending.is_none() && a.status.contains("точка монтирования"),
-            "точка монтирования не бьётся и обязана объяснять почему: {}",
+            a.status.contains("входить некуда") && a.du_shown().is_some_and(|b| b.on_fs_list()),
+            "спуск по строке-предупреждению не уводит в дерево: {}",
             a.status
         );
-        a.sel = rows.len() - 1;
-        a.on_key(KeyCode::Char('c'), KeyModifiers::NONE);
-        assert!(a.pending.is_none(), "по служебной строке не бьют");
+        // Выше дерева — список filesystem'ов, а не выдуманный путь: «наверх: /»
+        // отправляет искать корень не той filesystem'ы.
+        a.du_shown_mut()
+            .expect("обходчик на экране")
+            .enter("/dev/shm");
+        a.du_leave();
+        assert!(
+            a.status.contains("список filesystem'ов"),
+            "подъём из корня дерева обязан назвать список, а не путь: {}",
+            a.status
+        );
     }
 
     /// Ничего не прочитано — не «0»: недоступная точка и PSS без значения
@@ -2642,17 +3066,20 @@ mod tests {
         let mut a = window_app();
         a.set_tab(1);
         let body: String = row_lines(&a.grid(), 100).join("");
+        // Вкладка tmpfs — браузер: список filesystem'ов домена снят через его
+        // `/proc/<pid>/root` и здесь не читается. «Пустого» списка быть не может:
+        // пустой без причины читается как «в RAM ничего нет».
         assert!(
-            body.contains("EACCES"),
-            "недоступная точка обязана кричать:\n{body}"
+            body.contains("tmpfs внутри домена"),
+            "чужое дерево обязано быть названо чужим:\n{body}"
         );
         assert!(
-            body.contains("ещё 1 — та же ФС"),
-            "повтор той же ФС назван отдельной строкой:\n{body}"
+            body.contains("не прочитан") || body.contains("EACCES"),
+            "недоступный список обязан кричать, а не молчать:\n{body}"
         );
         assert!(
-            a.selectable() >= 5,
-            "точки, файлы и служебные строки — все под курсором: {}",
+            a.du_rows().is_some() && a.selectable() >= 2,
+            "ряды дерева и они же под курсором: {}",
             a.selectable()
         );
         a.set_tab(0);

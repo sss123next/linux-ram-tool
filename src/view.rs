@@ -7,10 +7,12 @@
 //! «НЕ УЧТЕНО» можно покрасить только найдя подстроку, смысл строки уже потерян.
 //! Числа нигде не округляются «в пользу картины»: `unaccounted` — отдельная строка.
 
+use crate::ledger::du;
 use crate::ledger::inside::Inside;
 use crate::ledger::{cgroup, namespaces, Snapshot};
 use crate::t;
 use crate::theme::Tone;
+use crate::tn3;
 
 /// Строка данных и её смысл. Тон — не украшение: по нему TUI отличает
 /// «измерено и хорошо» от «не измерено» и от «в учёте дырка».
@@ -63,7 +65,7 @@ pub struct Toned {
 }
 
 impl Toned {
-    fn new(text: impl Into<String>, tone: Tone) -> Self {
+    pub(crate) fn new(text: impl Into<String>, tone: Tone) -> Self {
         Toned {
             text: text.into(),
             tone,
@@ -789,29 +791,548 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
     g
 }
 
-/// tmpfs + SysV shm: память без процесса-владельца.
-pub fn shmem_grid(s: &Snapshot) -> Grid {
-    let mut g = Grid::new(&[
-        t!("источник"),
-        t!("занято"),
-        t!("размер/ ceiling"),
-        t!("примечание"),
-    ]);
-    let mut t: Vec<_> = s.owners.tmpfs.iter().collect();
-    t.sort_by_key(|m| std::cmp::Reverse(m.used_kb));
-    for m in t {
-        g.push(
+/// Ряд дерева tmpfs. Тип один на оба входа — плоскость `tmpfs+shm` и вкладку
+/// «tmpfs» окна домена: в ряде живёт и путь, и способ к нему попасть (`at`), плюс
+/// идентичность узла. Ряд и цель рождаются в одном проходе (`DuTable`), поэтому
+/// курсор не может указывать на один файл, а `c` — удалить другой.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuRow {
+    /// Верхний уровень: одна уникальная filesystem'а. Та же память в двух точках
+    /// показана одной строкой — вторая посчитала бы её дважды.
+    Fs {
+        mountpoint: String,
+    },
+    Dir {
+        inner: String,
+        /// Сумма детей неполная: это «не меньше», а не «ровно».
+        floor: bool,
+        stable: du::Stable,
+    },
+    File {
+        inner: String,
+        stable: du::Stable,
+    },
+    /// Симлинк или особый файл: место занимает, но файлом не является.
+    Leaf {
+        inner: String,
+        kind: &'static str,
+        stable: du::Stable,
+    },
+    /// Строка `..`: подъём на уровень выше или к списку filesystem'ов.
+    Up,
+    /// Строка «где мы»: путь текущего каталога рядом с занятостью ФС — две
+    /// независимые оценки одной памяти. Это место, а не узел: бьют по узлам
+    /// под ним, ряд-заголовок не удаляется ничем.
+    Here {
+        path: String,
+    },
+    /// SysV сегмент — только в нашей плоскости: в чужом namespace свои ID.
+    Shm {
+        shmid: u64,
+    },
+    Note(String),
+}
+
+impl DuRow {
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            DuRow::Fs { mountpoint }
+            | DuRow::Dir {
+                inner: mountpoint, ..
+            }
+            | DuRow::File {
+                inner: mountpoint, ..
+            }
+            | DuRow::Leaf {
+                inner: mountpoint, ..
+            }
+            | DuRow::Here { path: mountpoint } => Some(mountpoint),
+            DuRow::Up | DuRow::Shm { .. } | DuRow::Note(_) => None,
+        }
+    }
+
+    pub fn stable(&self) -> Option<du::Stable> {
+        match self {
+            DuRow::Dir { stable, .. } | DuRow::File { stable, .. } | DuRow::Leaf { stable, .. } => {
+                Some(*stable)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Сетка дерева вместе с её рядами: ровно одна конструкция на оба входа, и число
+/// строк в ней — единственное, что знает про курсор (`selectable` в `tui`).
+pub struct DuTable {
+    pub grid: Grid,
+    pub rows: Vec<DuRow>,
+}
+
+/// Подсказка клавиш браузера — одна на плоскость `tmpfs+shm` и на вкладку окна,
+/// потому что клавиши там действительно те же.
+pub fn du_steps() -> &'static str {
+    t!("Enter войти · Backspace наверх · c удалить · e переснять")
+}
+
+/// Таблица дерева tmpfs: список filesystem'ов наверху, содержимое каталога внутри.
+/// `snap` нужен только для SysV-сегментов — они живут в нашем namespace и в чужое
+/// окно не попадают.
+pub fn du_table(b: &du::Browser, s: &Snapshot) -> DuTable {
+    struct Sink {
+        g: Grid,
+        rows: Vec<DuRow>,
+    }
+    impl Sink {
+        fn push(&mut self, cells: Vec<String>, tone: Tone, row: DuRow) {
+            self.g.push(cells, tone);
+            self.rows.push(row);
+        }
+    }
+    let mut sink = Sink {
+        g: Grid::new(&[t!("имя"), t!("занято"), t!("длина"), t!("примечание")]),
+        rows: Vec::new(),
+    };
+    // Чужое дерево обязано быть названо сразу: ряды выглядят обычными путями, но
+    // снаружи это `/proc/<pid>/root/...`, и удар идёт по ним, а не по тому, что
+    // пользователь видит у себя.
+    if let du::Place::Through(pid) = b.at {
+        let why = format!("{} · /proc/{}/root", t!("tmpfs внутри домена"), pid);
+        sink.push(
             vec![
-                format!("tmpfs {}", m.mountpoint),
-                hum_u(m.used_kb),
-                hum_u(m.total_kb),
+                why.clone(),
                 String::new(),
+                String::new(),
+                t!("ряды окна ведут в чужую mount namespace").to_string(),
             ],
-            Tone::Text,
+            Tone::Blind,
+            DuRow::Note(why),
         );
     }
+    if let Some(err) = &b.roots_err {
+        // «Не прочитали» обязано отличаться от «пусто»: пустой список без причины
+        // читается как «в RAM ничего нет».
+        sink.push(
+            vec![
+                "tmpfs".to_string(),
+                t!("нет данных").to_string(),
+                String::new(),
+                format!("{}: {err}", t!("список не прочитан")),
+            ],
+            Tone::Blind,
+            DuRow::Note(err.clone()),
+        );
+    }
+    if b.on_fs_list() {
+        if b.roots.is_empty() && b.roots_err.is_none() {
+            sink.push(
+                vec![
+                    "tmpfs".to_string(),
+                    String::new(),
+                    String::new(),
+                    t!("ни одной volatile-ФС: в RAM хранится только SysV shm").to_string(),
+                ],
+                Tone::Ok,
+                DuRow::Note(t!("ни одной volatile-ФС: в RAM хранится только SysV shm").to_owned()),
+            );
+        }
+        for r in &b.roots {
+            let mut note = Vec::new();
+            if let Some(total) = r.total_kb {
+                note.push(format!("{} {}", t!("всего"), hum_u(total)));
+            }
+            note.push(format!("dev {}", r.dev));
+            if !r.also.is_empty() {
+                // Те же данные в другой точке — не ещё одна память, и обязаны быть
+                // названы, а не плодить строки в сумме.
+                note.push(format!("⧉ {}", r.also.join(", ")));
+            }
+            if let Some(why) = &r.unreadable {
+                note.push(why.clone());
+            }
+            sink.push(
+                vec![
+                    format!("tmpfs {}", r.mountpoint),
+                    hum(r.used_kb),
+                    String::new(),
+                    note.join(" · "),
+                ],
+                if r.unreadable.is_some() {
+                    Tone::Blind
+                } else {
+                    Tone::Ok
+                },
+                DuRow::Fs {
+                    mountpoint: r.mountpoint.clone(),
+                },
+            );
+        }
+        if b.at == du::Place::Ours {
+            sysv_rows(&mut |cells, tone, row| sink.push(cells, tone, row), s);
+        }
+        return DuTable {
+            grid: sink.g,
+            rows: sink.rows,
+        };
+    }
+
+    // Внутри дерева: сначала строка «где мы», чтобы занятость ФС была видна рядом
+    // с суммой детей — это независимая проверка одной и той же величины.
+    let current = b.current().unwrap_or("/").to_owned();
+    let mut here = vec![current.clone()];
+    if let Some(r) = b.root() {
+        here.push(format!("{} {}", t!("занято"), hum(r.used_kb)));
+        if let Some(total) = r.total_kb {
+            here.push(format!("{} {}", t!("всего"), hum_u(total)));
+        }
+        here.push(format!("dev {}", r.dev));
+    }
+    here.push(t!("дерево переснимается по e").to_owned());
+    sink.push(
+        vec![
+            here.join(" · "),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        Tone::Muted,
+        DuRow::Here {
+            path: current.clone(),
+        },
+    );
+    let Some(scan) = &b.scan else {
+        sink.push(
+            vec![
+                t!("дерево не снято").to_string(),
+                String::new(),
+                String::new(),
+                t!("e — переснять").to_string(),
+            ],
+            Tone::Blind,
+            DuRow::Note(t!("дерево не снято").to_owned()),
+        );
+        return DuTable {
+            grid: sink.g,
+            rows: sink.rows,
+        };
+    };
+    if let Some(err) = &scan.err {
+        // Отказ словами и рядом с тем путём, на который нажали.
+        sink.push(
+            vec![
+                t!("отказ").to_string(),
+                String::new(),
+                String::new(),
+                err.clone(),
+            ],
+            Tone::Bad,
+            DuRow::Note(format!("{current}: {err}")),
+        );
+        return DuTable {
+            grid: sink.g,
+            rows: sink.rows,
+        };
+    }
+    sink.push(
+        vec![
+            "↑ ..".into(),
+            String::new(),
+            String::new(),
+            if b.path.is_none() {
+                t!("список filesystem'ов").to_string()
+            } else {
+                t!("наверх").to_string()
+            },
+        ],
+        Tone::Muted,
+        DuRow::Up,
+    );
+    let mut shown = 0u64;
+    for e in &scan.entries {
+        let mark = match e.kind {
+            du::Kind::Dir => "/",
+            du::Kind::Symlink => "@",
+            du::Kind::Special => "!",
+            du::Kind::File => "",
+        };
+        let held = if e.floor {
+            format!("{} {}", t!("минимум"), hum_u(e.hold_kb))
+        } else {
+            hum_u(e.hold_kb)
+        };
+        let mut note = Vec::new();
+        if let Some(n) = e.entries {
+            note.push(tn3!("{} запись", "{} записи", "{} записей", n, n).to_owned());
+        }
+        if e.foreign {
+            note.push(t!("чужая ФС — не наша RAM и не наша ответственность").to_owned());
+        }
+        if let Some(why) = &e.denied {
+            note.push(why.clone());
+        }
+        let row = if e.dir() {
+            DuRow::Dir {
+                inner: e.inner.clone(),
+                floor: e.floor,
+                stable: e.stable,
+            }
+        } else if e.kind == du::Kind::File {
+            DuRow::File {
+                inner: e.inner.clone(),
+                stable: e.stable,
+            }
+        } else {
+            DuRow::Leaf {
+                inner: e.inner.clone(),
+                kind: match e.kind {
+                    du::Kind::Symlink => "ссылка",
+                    _ => "особый файл",
+                },
+                stable: e.stable,
+            }
+        };
+        let tone = if e.denied.is_some() || e.foreign {
+            Tone::Blind
+        } else if e.floor {
+            Tone::Warn
+        } else {
+            Tone::Text
+        };
+        shown = shown.saturating_add(e.hold_kb);
+        sink.push(
+            vec![
+                format!("{}{}", e.name, mark),
+                held,
+                hum_u(e.apparent_kb),
+                note.join(" · "),
+            ],
+            tone,
+            row,
+        );
+    }
+    if scan.entries.is_empty() {
+        // Пустой каталог — измеренный ноль, и он обязан выглядеть иначе, чем
+        // «не прочитали» выше.
+        sink.push(
+            vec![
+                t!("пусто").to_string(),
+                String::new(),
+                String::new(),
+                t!("в каталоге нет записей").to_string(),
+            ],
+            Tone::Ok,
+            DuRow::Note(t!("в каталоге нет записей").to_owned()),
+        );
+    }
+    if scan.truncated {
+        sink.push(
+            vec![
+                t!("обход срезан").to_string(),
+                String::new(),
+                String::new(),
+                t!(
+                    "бюджет обхода {} узлов исчерпан — суммы ниже по дереву указаны как «не меньше» и список неполон",
+                    scan.visited.max(1)
+                )
+                .to_owned(),
+            ],
+            Tone::Warn,
+            DuRow::Note(t!("обход срезан").to_owned()),
+        );
+    }
+    if scan.denied > 0 {
+        sink.push(
+            vec![
+                t!("не прочитано").to_string(),
+                String::new(),
+                String::new(),
+                tn3!(
+                    "{} каталог недоступен — его содержимое в сумму не вошло",
+                    "{} каталога недоступно — их содержимое в сумму не вошло",
+                    "{} каталогов недоступно — их содержимое в сумму не вошло",
+                    scan.denied,
+                    scan.denied
+                )
+                .to_owned(),
+            ],
+            Tone::Blind,
+            DuRow::Note(t!("не прочитано").to_owned()),
+        );
+    }
+    if scan.foreign > 0 {
+        sink.push(
+            vec![
+                t!("чужие ФС").to_string(),
+                String::new(),
+                String::new(),
+                tn3!(
+                    "{} вложенное монтирование другой filesystem'ы не считалось и не удаляется",
+                    "{} вложенных монтирования другой filesystem'ы не считалось и не удаляется",
+                    "{} вложенных монтирований другой filesystem'ы не считалось и не удаляется",
+                    scan.foreign,
+                    scan.foreign
+                )
+                .to_owned(),
+            ],
+            Tone::Muted,
+            DuRow::Note(t!("чужие ФС").to_owned()),
+        );
+    }
+    if let Some(used) = b.root().and_then(|r| r.used_kb) {
+        if shown > used {
+            sink.push(
+                vec![
+                    t!("сумма расходится с filesystem'ой").to_string(),
+                    hum_u(shown),
+                    hum_u(used),
+                    t!("сумма верхнего уровня больше занятого сейчас: дерево старше измерения — e переснимет его").to_owned(),
+                ],
+                Tone::Warn,
+                DuRow::Note(t!("сумма расходится с filesystem'ой").to_owned()),
+            );
+        }
+    }
+    DuTable {
+        grid: sink.g,
+        rows: sink.rows,
+    }
+}
+
+/// Подробности ряда: чем отличается RAM от длины, почему сумма «не меньше», что
+/// именно сделает удаление и чем отличается путь в чужом namespace.
+pub fn du_detail(b: &du::Browser, row: &DuRow) -> Vec<Toned> {
+    let mut out: Vec<Toned> = Vec::new();
+    let at = b.at;
+    match row {
+        DuRow::Note(text) => {
+            out.push(Toned::new(format!("· {text}"), Tone::Text));
+            out.push(Toned::new(
+                t!("служебная строка: удалять нечего").to_owned(),
+                Tone::Text,
+            ));
+        }
+        DuRow::Up => out.push(Toned::new(
+            t!("Enter — наверх; там курсор встанет туда же, где стоял").to_owned(),
+            Tone::Text,
+        )),
+        DuRow::Here { path } => {
+            out.push(Toned::new(path.clone(), Tone::Text));
+            out.push(Toned::new(
+                t!("ряд называет место, где мы сейчас: удаляют узлы под ним, сама строка не удаляется").to_owned(),
+                Tone::Text,
+            ));
+        }
+        DuRow::Shm { shmid } => {
+            out.push(Toned::new(format!("SysV #{shmid}"), Tone::Text));
+        }
+        DuRow::Fs { mountpoint } => {
+            out.push(Toned::new(mountpoint.clone(), Tone::Text));
+            out.push(Toned::new(
+                t!("Enter — войти в дерево; удаляем файлы, а не filesystem целиком").to_owned(),
+                Tone::Text,
+            ));
+            if let Some(r) = b.roots.iter().find(|r| &r.mountpoint == mountpoint) {
+                if !r.also.is_empty() {
+                    out.push(Toned::new(
+                        format!(
+                            "{}: {}",
+                            t!("те же данные смонтированы здесь"),
+                            r.also.join(", ")
+                        ),
+                        Tone::Text,
+                    ));
+                    out.push(Toned::new(t!(
+                        "одна tmpfs в двух точках — одна память; строка одна, и сумма от этого не меняется"
+                    ).to_owned(), Tone::Muted));
+                }
+                if let Some(why) = &r.unreadable {
+                    out.push(Toned::new(
+                        format!("{}: {why}", t!("не измерено")),
+                        Tone::Text,
+                    ));
+                }
+            }
+        }
+        DuRow::Dir {
+            inner,
+            floor,
+            stable,
+        } => {
+            out.push(Toned::new(inner.clone(), Tone::Text));
+            if *floor {
+                out.push(Toned::new(
+                    t!(
+                    "сумма «не меньше»: обход был срезан бюджетом или внутрь чего-то не пустили"
+                )
+                    .to_owned(),
+                    Tone::Text,
+                ));
+            }
+            out.push(Toned::new(t!(
+                "каталог: c удалит его целиком со содержимым — обход при удалении идёт заново, и если дерево не влезает в бюджет, удаление отказывается словами"
+            ).to_owned(), Tone::Text));
+            out.push(Toned::new(
+                format!("dev {} · inode {}", stable.dev, stable.ino),
+                Tone::Muted,
+            ));
+        }
+        DuRow::File { inner, stable } => {
+            out.push(Toned::new(inner.clone(), Tone::Text));
+            out.push(Toned::new(t!(
+                "в RAM — занятые блоки; длина — размер файла. Дырявый или выгруженный файл держит 0 при немалой длине"
+            ).to_owned(), Tone::Text));
+            out.push(Toned::new(
+                format!("dev {} · inode {}", stable.dev, stable.ino),
+                Tone::Muted,
+            ));
+        }
+        DuRow::Leaf { inner, kind, .. } => {
+            out.push(Toned::new(inner.clone(), Tone::Text));
+            out.push(Toned::new(
+                t!("особый файл: удаляется сам узел, куда он ведёт — не трогаем").to_owned(),
+                Tone::Text,
+            ));
+            out.push(Toned::new((*kind).to_owned(), Tone::Muted));
+        }
+    }
+    if let Some(path) = row.path() {
+        // Метка обязана соответствовать удару: removal дают только узлы — файл,
+        // каталог, особый файл. Ряд filesystem'ы и ряд «где мы» называют место, а
+        // не цель, и подписать их «удаляем по пути» значит пообещать удар, которого
+        // ни одна клавиша по этому ряду не отдаст никогда.
+        let target = matches!(
+            row,
+            DuRow::Dir { .. } | DuRow::File { .. } | DuRow::Leaf { .. }
+        );
+        if at.carrier().is_some() {
+            // Тот же путь, что показан во вкладке, и то, по чему пойдёт unlink:
+            // наружу он собирается через `/proc/<pid>/root`.
+            let label = if target {
+                t!("удаляем по пути")
+            } else {
+                t!("путь наружу")
+            };
+            out.push(Toned::new(
+                format!("{label}: {}", at.outer(path)),
+                Tone::Muted,
+            ));
+            out.push(Toned::new(
+                t!("то же дерево, та же RAM — путь просто виден через /proc/<pid>/root").to_owned(),
+                Tone::Muted,
+            ));
+        } else if target {
+            // Без носителя путь и есть то, что видно в ряду, — дублировать его
+            // отдельной строкой незачем.
+            out.push(Toned::new(path.to_owned(), Tone::Muted));
+        }
+    }
+    out
+}
+
+/// Ряды SysV shm: только для нашей плоскости. Возвращает текст ячеек, тон и ряд —
+/// снова одним проходом, чтобы курсор и цель не разъехались.
+fn sysv_rows(push: &mut dyn FnMut(Vec<String>, Tone, DuRow), s: &Snapshot) {
     if s.owners.sysv_unavailable {
-        g.push(
+        push(
             vec![
                 "SysV shm".into(),
                 t!("нет данных").into(),
@@ -819,10 +1340,10 @@ pub fn shmem_grid(s: &Snapshot) -> Grid {
                 t!("/proc/sysvipc/shm недоступен").into(),
             ],
             Tone::Blind,
+            DuRow::Note(t!("/proc/sysvipc/shm недоступен").to_owned()),
         );
     } else if s.owners.sysv.is_empty() {
-        // Измеренный ноль: он обязан выглядеть иначе, чем «нет данных» выше.
-        g.push(
+        push(
             vec![
                 "SysV shm".into(),
                 "0".into(),
@@ -830,11 +1351,12 @@ pub fn shmem_grid(s: &Snapshot) -> Grid {
                 t!("сегментов нет").into(),
             ],
             Tone::Ok,
+            DuRow::Note(t!("сегментов нет").to_owned()),
         );
     } else {
         let page_kb = crate::ledger::tmpfs::page_size_kb();
         for seg in &s.owners.sysv {
-            g.push(
+            push(
                 vec![
                     format!("SysV #{} key={:#x}", seg.shmid, seg.key),
                     hum_u(seg.resident_bytes(page_kb * 1024) / 1024),
@@ -846,10 +1368,10 @@ pub fn shmem_grid(s: &Snapshot) -> Grid {
                     ),
                 ],
                 Tone::Text,
+                DuRow::Shm { shmid: seg.shmid },
             );
         }
     }
-    g
 }
 
 /// Матрица возможностей: что доступно данному запуску, а что нет и почему.
@@ -1490,19 +2012,23 @@ pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
             }
         }
     }
-    for t in &i.tmpfs {
-        let used = match (t.used_kb, t.total_kb) {
-            (Some(u), Some(total)) => format!("занято {} из {}", hum_u(u), hum_u(total)),
-            _ => "занято: statvfs не дал — это не ноль".to_string(),
-        };
-        let entries = match t.entries {
-            Some(n) if t.files.is_empty() => format!("{n} записей, ни одной файлом не является"),
-            Some(n) => format!("{n} записей"),
-            None => "содержимое не видно".into(),
-        };
+    if !i.tmpfs.is_empty() {
+        // Точки монтирования перечисляем здесь: это объясняет, сколько RAM держит
+        // домен и чего мы не прочитали. Плоский список *файлов* убран — его считает
+        // обходчик на своей вкладке, а второй список рисовал бы вдвое меньше правды.
         out.push(Toned::new(
-            format!(
-                "  · {}{} [{}] — {used} · {entries}",
+            t!("tmpfs внутри домена: {}", i.tmpfs.len()),
+            Tone::Text,
+        ));
+        for t in &i.tmpfs {
+            let used = match (t.used_kb, t.total_kb) {
+                (Some(u), Some(total)) => {
+                    format!("{} {} из {}", t!("занято"), hum_u(u), hum_u(total))
+                }
+                _ => t!("занято: statvfs не дал — это не ноль").to_owned(),
+            };
+            let mut line = format!(
+                "  · {}{} [{}] — {used}",
                 t.mountpoint,
                 if t.also.is_empty() {
                     String::new()
@@ -1510,63 +2036,56 @@ pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
                     format!(" +{}", t.also.len())
                 },
                 t.dev,
-            ),
-            if t.used_kb.unwrap_or(0) > 0 {
-                Tone::Warn
-            } else {
-                Tone::Text
-            },
+            );
+            if let Some(why) = &t.unreadable {
+                line.push_str(&format!(" · {why}"));
+            }
+            out.push(Toned::new(
+                line,
+                if t.unreadable.is_some() {
+                    Tone::Blind
+                } else if t.used_kb.unwrap_or(0) > 0 {
+                    Tone::Warn
+                } else {
+                    Tone::Text
+                },
+            ));
+            if !t.also.is_empty() {
+                let shown = t
+                    .also
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let rest = t.also.len().saturating_sub(4);
+                let more = if rest > 0 {
+                    format!(" +{rest}")
+                } else {
+                    String::new()
+                };
+                out.push(Toned::new(
+                    format!("      {}: {shown}{more}", t!("та же ФС в других точках")),
+                    Tone::Muted,
+                ));
+            }
+        }
+        out.push(Toned::new(
+            t!("деревья этих tmpfs — на вкладке «tmpfs внутри домена» (`Tab`): занято по узлам, удаление с того же ряда"),
+            Tone::Muted,
         ));
-        if !t.also.is_empty() {
-            let shown = t
-                .also
-                .iter()
-                .take(4)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let rest = t.also.len().saturating_sub(4);
-            out.push(Toned::new(
-                format!(
-                    "      та же ФС в других точках: {shown}{}",
-                    if rest > 0 {
-                        format!(", …ещё {rest}")
-                    } else {
-                        String::new()
-                    }
-                ),
-                Tone::Muted,
-            ));
-        }
-        for (name, size) in &t.files {
-            let sz = size.map_or("не файл".into(), hum_u);
-            out.push(Toned::new(format!("      · {name} — {sz}"), Tone::Muted));
-        }
-        if t.truncated {
-            out.push(Toned::new(
-                t!(
-                    "      · …показаны крупнейшие {}, всего {} — список обрезали мы",
-                    crate::ledger::inside::MAX_FILES,
-                    t.entries.unwrap_or(0)
-                ),
-                Tone::Muted,
-            ));
-        }
-        if let Some(e) = &t.unreadable {
-            out.push(Toned::new(
-                format!("      ! содержимое недоступно ({e}) через {}", t.via),
-                Tone::Bad,
-            ));
-        }
     }
     if let Some(e) = &i.root_err {
         out.push(Toned::new(
-            format!("  ! корень его mount namespace читается не целиком ({e})"),
+            format!(
+                "  ! {} ({e})",
+                t!("корень его mount namespace читается не целиком")
+            ),
             Tone::Warn,
         ));
     }
     out.push(Toned::new(
-        "удалять файлы tmpfs отсюда — путь через /proc/<pid>/root: то же самое дерево, тот же RAM",
+        t!("удалять файлы tmpfs отсюда — путь через /proc/<pid>/root: то же самое дерево, тот же RAM"),
         Tone::Muted,
     ));
     out
@@ -1591,11 +2110,11 @@ impl InsideTab {
     }
 
     /// Подсказка ступеней вкладки — те же клавиши, что на соответствующей плоскости,
-    /// и только они: над файлом tmpfs нет ни стопа, заморозки.
+    /// и только они: над файлом tmpfs нет ни стопа, ни заморозки.
     pub fn steps_hint(self) -> &'static str {
         match self {
             InsideTab::Pids => "s стоп · o остудить · p выгрузить · c убить",
-            InsideTab::Tmpfs => " курсор на файл · c удалить",
+            InsideTab::Tmpfs => du_steps(),
         }
     }
 
@@ -1615,16 +2134,6 @@ impl InsideTab {
 pub enum InsideRow {
     /// Задача: управляем **нашим** номером (внутренний чужому сигналу не годится).
     Pid(u32),
-    /// Точка монтирования tmpfs. Сам маунт не чистят — чистят его файлы.
-    Mount { mountpoint: String },
-    /// Файл tmpfs. `path` — путь **внутри** namespace: именно его принимает
-    /// `RemoveTmpfsFile`, а наружу он собирается как `/proc/<leader>/root` + он же.
-    File {
-        mountpoint: String,
-        name: String,
-        path: String,
-        size_kb: Option<u64>,
-    },
     /// Ряд есть, действия нет: заголовок раздела, «показаны не все», не-файл,
     /// недоступный каталог. Отдельный вариант, а не `None`: ряд обязан остаться в
     /// общем списке, иначе следующие за ним съедут.
@@ -1657,228 +2166,79 @@ fn inner_pids_sorted(i: &Inside) -> Vec<&crate::ledger::inside::InnerPid> {
     v
 }
 
-/// Порядок tmpfs: по занятому, неизмеренное — вниз.
-fn tmpfs_sorted(i: &Inside) -> Vec<&crate::ledger::inside::InnerTmpfs> {
-    let mut v: Vec<_> = i.tmpfs.iter().collect();
-    v.sort_by(|a, b| {
-        b.used_kb
-            .unwrap_or(0)
-            .cmp(&a.used_kb.unwrap_or(0))
-            .then_with(|| a.mountpoint.cmp(&b.mountpoint))
-    });
-    v
-}
-
-/// Таблица вкладки окна домена. `leader` нужен только для одного: путь удара
-/// собирается от него, и вряду он обязан принадлежать тому же домену, чьи клетки
-/// показаны в этой строке.
-pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
-    let mut t = match tab {
-        InsideTab::Pids => InsideTable {
-            grid: Grid::new(&[t!("pid наш"), t!("внутри"), "pid ns", "PSS", t!("имя")]),
-            rows: Vec::new(),
-        },
-        InsideTab::Tmpfs => InsideTable {
-            grid: Grid::new(&[
-                "tmpfs внутри домена",
-                "занято",
-                "всего",
-                "записей",
-                "примечание",
-            ]),
-            rows: Vec::new(),
-        },
+/// Таблица вкладки «процессы домена». Вкладку tmpfs рисует `du_table` — та же
+/// функция, что рисует плоскость `tmpfs+shm`; различается только `Place`.
+pub fn inside_table(i: &Inside) -> InsideTable {
+    let mut t = InsideTable {
+        grid: Grid::new(&[t!("pid наш"), t!("внутри"), "pid ns", "PSS", t!("имя")]),
+        rows: Vec::new(),
     };
-    match tab {
-        InsideTab::Pids => {
-            let pids = inner_pids_sorted(i);
-            if pids.is_empty() {
-                t.push(
-                    vec![
-                        match &i.pids_err {
-                            Some(e) => format!("ни одного участника не прочитано ({e})"),
-                            None => {
-                                format!("ни одного участника не прочитано: пробовали {}", i.probed)
-                            }
-                        },
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                    ],
-                    Tone::Blind,
-                    InsideRow::Note,
-                );
-                return t;
-            }
-            for p in pids {
-                // Внутренний номер показываем только там, где он отличается: своя
-                // pid namespace (один уровень в цепочке) даёт две одинаковые колонки,
-                // и глаз ищет разницу, которой нет. Мерить уровнем, а не совпадением
-                // чисел: вложенный namespace может случайно дать тот же номер, и тогда
-                // «тот же» стало бы утверждением про namespace, а не про число.
-                let inner = match p.inner {
-                    Some(_) if p.levels <= 1 => "тот же".into(),
-                    Some(n) => n.to_string(),
-                    None => "?".into(),
-                };
-                let levels = if p.levels == 0 {
-                    "?".into()
-                } else if p.levels == 1 {
-                    "—".into()
-                } else {
-                    format!("{}", p.levels - 1)
-                };
-                let tone = match p.pss_kb {
-                    Some(kb) if kb > 0 => Tone::Text,
-                    Some(_) => Tone::Muted,
-                    None => Tone::Unaccounted,
-                };
-                t.push(
-                    vec![
-                        p.outer.to_string(),
-                        inner,
-                        levels,
-                        hum(p.pss_kb),
-                        p.name.clone(),
-                    ],
-                    tone,
-                    InsideRow::Pid(p.outer),
-                );
-            }
-            if let Some(e) = &i.pids_err {
-                t.push(
-                    vec![
-                        format!("прочитано {} из {} · {e}", i.pids.len(), i.probed),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                    ],
-                    Tone::Warn,
-                    InsideRow::Note,
-                );
-            }
-        }
-        InsideTab::Tmpfs => {
-            if let Some(e) = &i.mounts_err {
-                t.push(
-                    vec![
-                        format!("монтирования не прочитаны ({e})"),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        t!("это не «внутри чисто»").into(),
-                    ],
-                    Tone::Bad,
-                    InsideRow::Note,
-                );
-                return t;
-            }
-            let mounts = tmpfs_sorted(i);
-            if mounts.is_empty() {
-                t.push(
-                    vec![
-                        t!(
-                            "volatile-маунтов {} · ни один не поддаётся замеру",
-                            i.volatile_mounts
-                        ),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        if i.volatile_mounts == 0 {
-                            t!("RAM тут держать нечему").into()
-                        } else {
-                            t!("см. подробности по маунту").into()
-                        },
-                    ],
-                    Tone::Blind,
-                    InsideRow::Note,
-                );
-                return t;
-            }
-            for (k, m) in mounts.iter().enumerate() {
-                let last = k + 1 == mounts.len();
-                let branch = if last { "└" } else { "├" };
-                let note = match (&m.unreadable, m.also.is_empty()) {
-                    (Some(e), _) => format!("{} · недоступно ({})", m.dev, e),
-                    (None, false) => format!("{} · ещё в {} точках", m.dev, m.also.len()),
-                    (None, true) => m.dev.clone(),
-                };
-                let entries = match m.entries {
-                    Some(n) if m.truncated => format!("{}/{}", m.files.len(), n),
-                    Some(n) => n.to_string(),
-                    None => "?".into(),
-                };
-                let tone = match (&m.unreadable, m.used_kb) {
-                    (Some(_), _) => Tone::Blind,
-                    (None, Some(used)) if used > 0 => Tone::Warn,
-                    (None, Some(_)) => Tone::Muted,
-                    (None, None) => Tone::Blind,
-                };
-                t.push(
-                    vec![
-                        format!("{branch} {}", m.mountpoint),
-                        hum(m.used_kb),
-                        hum(m.total_kb),
-                        entries,
-                        note,
-                    ],
-                    tone,
-                    InsideRow::Mount {
-                        mountpoint: m.mountpoint.clone(),
+    {
+        let pids = inner_pids_sorted(i);
+        if pids.is_empty() {
+            t.push(
+                vec![
+                    match &i.pids_err {
+                        Some(e) => format!("ни одного участника не прочитано ({e})"),
+                        None => {
+                            format!("ни одного участника не прочитано: пробовали {}", i.probed)
+                        }
                     },
-                );
-                let sub = if last { " " } else { "│" };
-                for (n, (name, size)) in m.files.iter().enumerate() {
-                    let last_file = n + 1 == m.files.len() && !m.truncated;
-                    let glyph = if last_file { "└" } else { "├" };
-                    t.push(
-                        vec![
-                            format!("{sub}  {glyph} {name}"),
-                            hum(*size),
-                            String::new(),
-                            String::new(),
-                            match size {
-                                Some(_) => "unlink: c".into(),
-                                None => "не файл: удалять нечего".into(),
-                            },
-                        ],
-                        Tone::Muted,
-                        InsideRow::File {
-                            mountpoint: m.mountpoint.clone(),
-                            name: name.clone(),
-                            path: format!("{}/{}", m.mountpoint, name),
-                            size_kb: *size,
-                        },
-                    );
-                }
-                if m.truncated {
-                    t.push(
-                        vec![
-                            format!("{sub}  …показаны крупнейшие {}", m.files.len()),
-                            String::new(),
-                            String::new(),
-                            format!("из {}", m.entries.unwrap_or(0)),
-                            t!("список обрезали мы").into(),
-                        ],
-                        Tone::Muted,
-                        InsideRow::Note,
-                    );
-                }
-            }
-            let same = i.volatile_mounts.saturating_sub(i.tmpfs.len());
-            if same > 0 {
-                t.push(
-                    vec![
-                        format!("…ещё {same} — та же ФС"),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        t!("не показаны отдельно: память учтена один раз").into(),
-                    ],
-                    Tone::Muted,
-                    InsideRow::Note,
-                );
-            }
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ],
+                Tone::Blind,
+                InsideRow::Note,
+            );
+            return t;
+        }
+        for p in pids {
+            // Внутренний номер показываем только там, где он отличается: своя
+            // pid namespace (один уровень в цепочке) даёт две одинаковые колонки,
+            // и глаз ищет разницу, которой нет. Мерить уровнем, а не совпадением
+            // чисел: вложенный namespace может случайно дать тот же номер, и тогда
+            // «тот же» стало бы утверждением про namespace, а не про число.
+            let inner = match p.inner {
+                Some(_) if p.levels <= 1 => "тот же".into(),
+                Some(n) => n.to_string(),
+                None => "?".into(),
+            };
+            let levels = if p.levels == 0 {
+                "?".into()
+            } else if p.levels == 1 {
+                "—".into()
+            } else {
+                format!("{}", p.levels - 1)
+            };
+            let tone = match p.pss_kb {
+                Some(kb) if kb > 0 => Tone::Text,
+                Some(_) => Tone::Muted,
+                None => Tone::Unaccounted,
+            };
+            t.push(
+                vec![
+                    p.outer.to_string(),
+                    inner,
+                    levels,
+                    hum(p.pss_kb),
+                    p.name.clone(),
+                ],
+                tone,
+                InsideRow::Pid(p.outer),
+            );
+        }
+        if let Some(e) = &i.pids_err {
+            t.push(
+                vec![
+                    format!("прочитано {} из {} · {e}", i.pids.len(), i.probed),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ],
+                Tone::Warn,
+                InsideRow::Note,
+            );
         }
     }
     t
@@ -1889,7 +2249,7 @@ pub fn inside_table(i: &Inside, tab: InsideTab) -> InsideTable {
 ///
 /// `through` — pid, через который пойдёт удар (участник домена, не обязательно лидер):
 /// показываем ровно тот путь, по которому пойдёт запись, а не «примерно такой».
-pub fn inside_row_detail(i: &Inside, row: &InsideRow, through: u32) -> Vec<Toned> {
+pub fn inside_row_detail(i: &Inside, row: &InsideRow) -> Vec<Toned> {
     let mut out = Vec::new();
     match row {
         InsideRow::Note => {
@@ -1959,192 +2319,7 @@ pub fn inside_row_detail(i: &Inside, row: &InsideRow, through: u32) -> Vec<Toned
                 Tone::Muted,
             ));
         }
-        InsideRow::Mount { mountpoint } => {
-            let Some(m) = i.tmpfs.iter().find(|m| m.mountpoint == *mountpoint) else {
-                return vec![Toned::new("ряд исчез из замера", Tone::Warn)];
-            };
-            let fstype = i
-                .mounts
-                .iter()
-                .find(|x| x.dev == m.dev)
-                .map(|x| x.fstype.as_str())
-                .unwrap_or("?");
-            out.push(Toned::new(
-                format!("tmpfs {} [{}/{}]", m.mountpoint, fstype, m.dev),
-                Tone::Header,
-            ));
-            out.push(Toned::new(
-                format!("видно снаружи как {}", m.via),
-                Tone::Muted,
-            ));
-            out.push(Toned::new(
-                match (m.used_kb, m.total_kb) {
-                    (Some(u), Some(total)) => format!("занято {} из {}", hum_u(u), hum_u(total)),
-                    _ => "занято: statvfs не дал цифру — это не ноль".into(),
-                },
-                if m.used_kb.is_some() {
-                    Tone::Text
-                } else {
-                    Tone::Blind
-                },
-            ));
-            out.push(Toned::new(
-                match m.entries {
-                    Some(n) => format!("записей в каталоге: {n}"),
-                    None => "каталог не прочитан".into(),
-                },
-                Tone::Text,
-            ));
-            if !m.also.is_empty() {
-                out.push(Toned::new(
-                    format!(
-                        "та же ФС примонтирована ещё здесь: {} — память одного и того же \
-                         маунта показана один раз",
-                        m.also.join(", ")
-                    ),
-                    Tone::Muted,
-                ));
-            }
-            if let Some(e) = &m.unreadable {
-                out.push(Toned::new(
-                    format!("содержимое недоступно ({e}) — «пусто» отсюда не следует"),
-                    Tone::Blind,
-                ));
-            }
-            if m.truncated {
-                out.push(Toned::new(
-                    t!(
-                        "показаны крупнейшие {} из {}: список обрезали мы, а не ядро",
-                        m.files.len(),
-                        m.entries.unwrap_or(0)
-                    ),
-                    Tone::Muted,
-                ));
-            }
-            out.push(Toned::new(
-                "маунт не чистят: несите курсор на файл ниже и жмите c",
-                Tone::Muted,
-            ));
-        }
-        InsideRow::File {
-            mountpoint,
-            name,
-            path,
-            size_kb,
-        } => {
-            out.push(Toned::new(format!("{mountpoint}/{name}"), Tone::Header));
-            out.push(Toned::new(
-                match size_kb {
-                    Some(kb) => format!(
-                        " {} — unlink вернёт его RAM, когда держатели закроют fd",
-                        hum_u(*kb)
-                    ),
-                    None => "это не обычный файл: удалять нечего".into(),
-                },
-                if size_kb.is_some() {
-                    Tone::Text
-                } else {
-                    Tone::Muted
-                },
-            ));
-            out.push(Toned::new(
-                format!("путь внутри namespace: {path}"),
-                Tone::Muted,
-            ));
-            out.push(Toned::new(
-                format!("удар пойдёт через /proc/{through}/root{path}"),
-                Tone::Muted,
-            ));
-            if i.own_pid_ns {
-                out.push(Toned::new(
-                    "pid namespace домена — наш: файл рядом с нами, и наш `/proc` его тоже видит",
-                    Tone::Muted,
-                ));
-            }
-            out.push(Toned::new(
-                "c — unlink. Файл исчезнет из дерева; память отпустится, когда последний \
-                 держатель закроет дескриптор",
-                Tone::Muted,
-            ));
-        }
     }
-    out
-}
-
-pub fn shmem_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
-    let mut out = Vec::new();
-    let mut mounts: Vec<_> = s.owners.tmpfs.iter().collect();
-    mounts.sort_by_key(|m| std::cmp::Reverse(m.used_kb));
-    if let Some(m) = mounts.get(sel) {
-        out.push(Toned::new(
-            t!(
-                "tmpfs {} — занято {} из {}",
-                m.mountpoint,
-                hum_u(m.used_kb),
-                hum_u(m.total_kb)
-            ),
-            Tone::Text,
-        ));
-        out.push(Toned::new(
-            "  ↳ это RAM: swap для tmpfs отдельный, сброс кэша его не касается",
-            Tone::Muted,
-        ));
-        // Кто держит файлы этого маунта, включая удалённые.
-        let mut holders: Vec<(String, Tone)> = Vec::new();
-        for p in &s.owners.processes {
-            for h in &p.shm_holders {
-                if h.starts_with(&m.mountpoint) {
-                    holders.push((format!("{} (pid {})", h, p.pid), Tone::Text));
-                }
-            }
-            for h in &p.deleted_holders {
-                if h.starts_with(&m.mountpoint) {
-                    holders.push((format!("{} (deleted, pid {})", h, p.pid), Tone::Bad));
-                }
-            }
-        }
-        if holders.is_empty() {
-            out.push(Toned::new(
-                "  ↳ держатели не найдены в читаемом /proc (rootless?)",
-                Tone::Blind,
-            ));
-        } else {
-            for (h, tone) in holders.iter().take(12) {
-                out.push(Toned::new(format!("  · {h}"), *tone));
-            }
-            if holders.len() > 12 {
-                out.push(Toned::new(
-                    format!("  · …ещё {}", holders.len() - 12),
-                    Tone::Muted,
-                ));
-            }
-        }
-        return out;
-    }
-    if let Some(seg) = s.owners.sysv.get(sel.saturating_sub(mounts.len())) {
-        let page_kb = crate::ledger::tmpfs::page_size_kb();
-        out.push(Toned::new(
-            format!(
-                "SysV #{} key={:#x} выделено {} · residency {} · swap {}",
-                seg.shmid,
-                seg.key,
-                hum_u(seg.size_bytes / 1024),
-                hum_u(seg.resident_bytes(page_kb * 1024) / 1024),
-                hum_u(seg.swapped_bytes(page_kb * 1024) / 1024)
-            ),
-            Tone::Text,
-        ));
-        out.push(Toned::new(
-            t!(
-                "  ↳ nattch={}, создал pid {}; shm_segsz ≠ занятая RAM (учтены только страницы)",
-                seg.nattch,
-                seg.creator_pid
-            ),
-            Tone::Muted,
-        ));
-        return out;
-    }
-    out.push(Toned::new("нет строки", Tone::Muted));
     out
 }
 
@@ -2349,13 +2524,6 @@ pub fn has_children(s: &Snapshot, path: &str) -> bool {
         .cgroups
         .iter()
         .any(|c| c.depth > 0 && c.path.starts_with(&pre))
-}
-
-/// tmpfs по убыванию занятого — порядок для сетки, drill-down и целей.
-pub fn ranked_tmpfs(s: &Snapshot) -> Vec<&crate::ledger::tmpfs::TmpfsMount> {
-    let mut v: Vec<_> = s.owners.tmpfs.iter().collect();
-    v.sort_by_key(|m| std::cmp::Reverse(m.used_kb));
-    v
 }
 
 /// Детерминированный снапшот для тестов: живая система не должна диктовать ожидания.
@@ -3043,9 +3211,13 @@ mod tests {
             "«поля нет в ядре» — не заметка на полях, а незнание"
         );
         // Измеренный ноль и «нет данных» — разные утверждения, и тон это различает.
+        // Ряды SysV — часть той же таблицы tmpfs, поэтому проверяются на ней; свои
+        // mount'ы убраны, чтобы ни одна живая filesystem'а не сыграла за сегмент.
+        let mut b = du::Browser::new(du::Place::Ours);
+        b.roots.clear();
         let mut s = fx();
         s.owners.sysv_unavailable = true;
-        let blind_g = shmem_grid(&s);
+        let blind_g = du_table(&b, &s).grid;
         let blind = blind_g
             .rows
             .iter()
@@ -3053,7 +3225,7 @@ mod tests {
             .expect("нет данных");
         assert_eq!(blind.tone, Tone::Blind);
         s.owners.sysv_unavailable = false;
-        let zero_g = shmem_grid(&s);
+        let zero_g = du_table(&b, &s).grid;
         let measured_zero = zero_g
             .rows
             .iter()
@@ -3106,13 +3278,22 @@ mod tests {
         );
     }
 
+    /// SysV-сегменты живут в той же таблице, что и деревья, и пустой список обязан
+    /// отличаться от «shmctl не отдан»: первое — ноль, второе — незнание.
     #[test]
-    fn test_shmem_grid_distinguishes_empty_from_unavailable() {
+    fn test_du_table_separates_empty_sysv_from_unreadable_sysv() {
+        let mut b = du::Browser::new(du::Place::Ours);
+        b.roots.clear();
         let mut s = fx();
         s.owners.sysv_unavailable = true;
-        assert!(shmem_grid(&s).rows.iter().any(|r| r.get(1) == "нет данных"));
+        assert!(du_table(&b, &s)
+            .grid
+            .rows
+            .iter()
+            .any(|r| r.get(1) == "нет данных"));
         s.owners.sysv_unavailable = false;
-        assert!(shmem_grid(&s)
+        assert!(du_table(&b, &s)
+            .grid
             .rows
             .iter()
             .any(|r| r.get(1) == "0" && r.get(3) == "сегментов нет"));
@@ -3428,9 +3609,6 @@ mod tests {
                 via: "/proc/4242/root/dev/shm".into(),
                 used_kb: None,
                 total_kb: None,
-                files: Vec::new(),
-                truncated: false,
-                entries: None,
                 unreadable: Some("EACCES (permission denied)".into()),
             }],
             volatile_mounts: 2,

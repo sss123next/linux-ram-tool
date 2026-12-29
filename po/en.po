@@ -18,14 +18,8 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
-msgid "      · …показаны крупнейшие {}, всего {} — список обрезали мы"
-msgstr "      …top {} shown, {} total — the list was truncated by us"
-
 msgid "  ↳ anon {} + file {} (из них shmem {}) + slab {} — всё это уже включает детей"
 msgstr "  ↳ anon {} + file {} (of which shmem {}) + slab {} — children already included"
-
-msgid "  ↳ nattch={}, создал pid {}; shm_segsz ≠ занятая RAM (учтены только страницы)"
-msgstr "  ↳ nattch={}, created by pid {}; shm_segsz ≠ resident RAM (only faulted pages counted)"
 
 msgid "  ↳ overcommit=2: потолок CommitLimit {} − Committed_AS {}"
 msgstr "  ↳ overcommit=2: headroom CommitLimit {} − Committed_AS {}"
@@ -57,6 +51,15 @@ msgstr "-- page cache (Cached − Shmem)"
 msgid "/proc/sysvipc/shm недоступен"
 msgstr "/proc/sysvipc/shm unavailable"
 
+msgid "Enter войти · Backspace наверх · c удалить · e переснять"
+msgstr "Enter enter · Backspace up · c delete · e rescan"
+
+msgid "Enter — войти в дерево; удаляем файлы, а не filesystem целиком"
+msgstr "Enter — go into the tree; we delete files, never the whole filesystem"
+
+msgid "Enter — наверх; там курсор встанет туда же, где стоял"
+msgstr "Enter — go up; the cursor lands where it stood here"
+
 msgid "MemAvailable {} (оценка ядра) | Shmem {} — несбрасываем, это не «buff/cache»"
 msgstr "MemAvailable {} (kernel estimate) | Shmem {} — not reclaimable, this is not “buff/cache”"
 
@@ -69,8 +72,8 @@ msgstr "PSS unknown"
 msgid "PSS-разрез по доменам (не слагаемое баланса); «держит» = PSS + tmpfs домена, tmpfs по доменам не складываются; ⧉ — видна не из одного домена · {} доменов"
 msgstr "PSS split by domain (not a balance term); 'held' = PSS + domain tmpfs, tmpfs does not sum across domains; ⧉ — visible from more than one domain · {} domains"
 
-msgid "RAM тут держать нечему"
-msgstr "Nothing here holds RAM"
+msgid "e — переснять"
+msgstr "e — rescan"
 
 msgid "ok (kill: pidfd закрыт — {})"
 msgstr "ok (kill: pidfd closed — {})"
@@ -84,8 +87,11 @@ msgstr "process_madvise (someone else's mm)"
 msgid "read-only: kill/лимиты недоступны"
 msgstr "read-only: kill/limits unavailable"
 
-msgid "tmpfs {} — занято {} из {}"
-msgstr "tmpfs {} — {} used out of {}"
+msgid "tmpfs внутри домена"
+msgstr "tmpfs inside the domain"
+
+msgid "tmpfs внутри домена: {}"
+msgstr "tmpfs inside the domain: {}"
 
 msgid "tmpfs внутри: {} уникальных суперблоков, занято {}{}"
 msgstr "tmpfs inside: {} unique superblocks, {} in use{}"
@@ -96,11 +102,26 @@ msgstr "tmpfs not readable ({})"
 msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
 msgstr "used {} = accounted {} + UNACCOUNTED {}"
 
-msgid "volatile-маунтов {} · ни один не поддаётся замеру"
-msgstr "{} volatile mounts · none of them measurable"
-
 msgid "{} proc · {} — оценка по процессам, измерить такой cgroup нечем"
 msgstr "{} proc · {} — estimate from processes, there is no way to measure this cgroup"
+
+msgid[0] "{} вложенное монтирование другой filesystem'ы не считалось и не удаляется"
+msgid[1] "{} вложенных монтирования другой filesystem'ы не считалось и не удаляется"
+msgid[2] "{} вложенных монтирований другой filesystem'ы не считалось и не удаляется"
+msgstr[0] "{} nested mount of another filesystem was neither counted nor deleted"
+msgstr[1] "{} nested mounts of another filesystem were neither counted nor deleted"
+
+msgid[0] "{} запись"
+msgid[1] "{} записи"
+msgid[2] "{} записей"
+msgstr[0] "{} entry"
+msgstr[1] "{} entries"
+
+msgid[0] "{} каталог недоступен — его содержимое в сумму не вошло"
+msgid[1] "{} каталога недоступно — их содержимое в сумму не вошло"
+msgid[2] "{} каталогов недоступно — их содержимое в сумму не вошло"
+msgstr[0] "{} directory is unavailable — its contents are not in the sum"
+msgstr[1] "{} directories are unavailable — their contents are not in the sum"
 
 msgid "{}домен {} процессов · лидер pid {} ({}) · uid {}"
 msgstr "{} domain {} processes · leader pid {} ({}) · uid {}"
@@ -117,6 +138,15 @@ msgstr "GHOSTS: {} {}"
 msgid "без него slab_detail пуст"
 msgstr "without it slab_detail is empty"
 
+msgid "бюджет обхода {} узлов исчерпан — суммы ниже по дереву указаны как «не меньше» и список неполон"
+msgstr "the {} node walk budget is exhausted — sums deeper in the tree read as “at least” and the list is incomplete"
+
+msgid "в RAM — занятые блоки; длина — размер файла. Дырявый или выгруженный файл держит 0 при немалой длине"
+msgstr "in RAM — blocks held; length — the file size. A sparse or swapped-out file keeps 0 at a non-trivial length"
+
+msgid "в каталоге нет записей"
+msgstr "the directory has no entries"
+
 msgid "вложенность pid namespace {}: задача сидит глубже одного уровня"
 msgstr "pid namespace nesting {}: the task sits deeper than one level"
 
@@ -126,20 +156,35 @@ msgstr "inside"
 msgid "возможность"
 msgstr "capability"
 
+msgid "всего"
+msgstr "total"
+
 msgid "выше нашего горизонта: {} не прочитан — память над нами считает невидимый предок"
 msgstr "above our horizon: {} unread — memory above us is counted by an invisible ancestor"
 
 msgid "да"
 msgstr "yes"
 
+msgid "дерево не снято"
+msgstr "tree not walked"
+
+msgid "дерево переснимается по e"
+msgstr "the tree is refreshed by e"
+
 msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел"
 msgstr "tree: “·” is a level, ▸ is collapsed; anon/file/shmem are hierarchical, “own” is this node only"
+
+msgid "деревья этих tmpfs — на вкладке «tmpfs внутри домена» (`Tab`): занято по узлам, удаление с того же ряда"
+msgstr "these tmpfs trees live on the “tmpfs inside the domain” tab (`Tab`): occupancy per node, deletion from the same row"
+
+msgid "держит"
+msgstr "held"
 
 msgid "держит {} — PSS участников плюс RAM его tmpfs; shmem посчитан дважды, поэтому и это не слагаемое баланса"
 msgstr "holds {} — participants' PSS plus the RAM of its tmpfs; shmem is counted twice, so this is not a balance term either"
 
-msgid "держит"
-msgstr "held"
+msgid "длина"
+msgstr "length"
 
 msgid "доля used"
 msgstr "share of used"
@@ -152,6 +197,9 @@ msgstr "present"
 
 msgid "занято"
 msgstr "used"
+
+msgid "занято: statvfs не дал — это не ноль"
+msgstr "used: statvfs gave nothing — this is not a zero"
 
 msgid "запас до OOM {} (MemAvailable {} + свободный swap {}) — {}"
 msgstr "headroom to OOM {} (MemAvailable {} + free swap {}) — {}"
@@ -168,17 +216,20 @@ msgstr "name"
 msgid "использовано"
 msgstr "used"
 
-msgid "источник"
-msgstr "source"
-
 msgid "кандидат в unaccounted"
 msgstr "candidate for unaccounted"
+
+msgid "каталог: c удалит его целиком со содержимым — обход при удалении идёт заново, и если дерево не влезает в бюджет, удаление отказывается словами"
+msgstr "directory: c deletes it whole along with its contents — the walk is redone at deletion time, and if the tree does not fit the budget the deletion refuses in words"
 
 msgid "комментарий"
 msgstr "comment"
 
 msgid "компонент"
 msgstr "component"
+
+msgid "корень его mount namespace читается не целиком"
+msgstr "its mount namespace root does not read completely"
 
 msgid "минимум"
 msgstr "min"
@@ -189,6 +240,12 @@ msgstr "mounts: {} · tmpfs/ramfs {} — only these hold RAM"
 msgid "мягкие ступени o/p открыты"
 msgstr "soft steps o/p are open"
 
+msgid "наверх"
+msgstr "up"
+
+msgid "наверх: {}"
+msgstr "moved up: {}"
+
 msgid "наш предок: умрём вместе с сессией"
 msgstr "our ancestor: we die together with the session"
 
@@ -198,8 +255,8 @@ msgstr "not visible"
 msgid "не измерено"
 msgstr "not measured"
 
-msgid "не показаны отдельно: память учтена один раз"
-msgstr "not shown separately: the memory is counted once"
+msgid "не прочитано"
+msgstr "not read"
 
 msgid "не складывается"
 msgstr "does not sum"
@@ -210,17 +267,32 @@ msgstr "no"
 msgid "нет данных"
 msgstr "no data"
 
+msgid "ни одной volatile-ФС: в RAM хранится только SysV shm"
+msgstr "no volatile filesystem at all: only SysV shm is held in RAM"
+
 msgid "нужен CAP_SYS_NICE в init user namespace"
 msgstr "CAP_SYS_NICE in the init user namespace is required"
 
 msgid "обновление только по r"
 msgstr "refresh only with r"
 
+msgid "обход срезан"
+msgstr "walk truncated"
+
 msgid "ограничений нет"
 msgstr "no limits"
 
+msgid "одна tmpfs в двух точках — одна память; строка одна, и сумма от этого не меняется"
+msgstr "one tmpfs in two mount points — one memory; a single row, and the sum does not change"
+
 msgid "освобождена"
 msgstr "released"
+
+msgid "особый файл: удаляется сам узел, куда он ведёт — не трогаем"
+msgstr "special file: unlinking it would remove the node it points at — left alone"
+
+msgid "отказ"
+msgstr "refused"
 
 msgid "отличается: {}"
 msgstr "differs: {}"
@@ -237,9 +309,6 @@ msgstr "flat list by “own” (it adds up), “subtree” across a level — it
 msgid "поддерево {} · своё {} · depth {}"
 msgstr "subtree {} · own {} · depth {}"
 
-msgid "показаны крупнейшие {} из {}: список обрезали мы, а не ядро"
-msgstr "showing the largest {} out of {}: the list was truncated by us, not by the kernel"
-
 msgid "посчитано"
 msgstr "accounted"
 
@@ -255,11 +324,20 @@ msgstr "process"
 msgid "процессы рисуют себе `{}` — путь от корня их cgroup namespace"
 msgstr "processes draw themselves as `{}` — the path from the root of their cgroup namespace"
 
-msgid "размер/ ceiling"
-msgstr "size/ ceiling"
+msgid "пусто"
+msgstr "empty"
+
+msgid "путь наружу"
+msgstr "outside path"
 
 msgid "разных ФС {} · {} точек повторяют их — память учтена один раз"
 msgstr "{} distinct filesystems · {} mount points duplicate them — the memory is counted once"
+
+msgid "ряд называет место, где мы сейчас: удаляют узлы под ним, сама строка не удаляется"
+msgstr "the row names where we are now: nodes under it get deleted, this row itself never does"
+
+msgid "ряды окна ведут в чужую mount namespace"
+msgstr "the window rows lead into someone else’s mount namespace"
 
 msgid "сам по себе ничего не гарантирует"
 msgstr "on its own it guarantees nothing"
@@ -270,20 +348,47 @@ msgstr "no segments"
 msgid "слагаемое модели: входит в «посчитано»"
 msgstr "term of the model: included in “accounted”"
 
-msgid "см. подробности по маунту"
-msgstr "see the per-mount details"
+msgid "служебная строка: удалять нечего"
+msgstr "bookkeeping row: nothing to delete"
 
 msgid "совпадает с нашим"
 msgstr "matches ours"
 
-msgid "список обрезали мы"
-msgstr "the list was truncated by us"
+msgid "список filesystem'ов"
+msgstr "filesystem list"
+
+msgid "список не прочитан"
+msgstr "list not read"
 
 msgid "срез: пересекается с другими строками, в «посчитано» не входит"
 msgstr "slice: overlaps other rows, not included in “accounted”"
 
+msgid "сумма «не меньше»: обход был срезан бюджетом или внутрь чего-то не пустили"
+msgstr "“at least” sum: the walk was cut by the budget or something refused to open"
+
+msgid "сумма верхнего уровня больше занятого сейчас: дерево старше измерения — e переснимет его"
+msgstr "the top-level sum exceeds what is used right now: the tree is older than the measurement — e rescans it"
+
+msgid "сумма расходится с filesystem'ой"
+msgstr "the sum disagrees with the filesystem"
+
+msgid "та же ФС в других точках"
+msgstr "same filesystem at other mount points"
+
+msgid "те же данные смонтированы здесь"
+msgstr "the same data is mounted here"
+
+msgid "то же дерево, та же RAM — путь просто виден через /proc/<pid>/root"
+msgstr "same tree, same RAM — the path is merely visible through /proc/<pid>/root"
+
 msgid "убийство невидимых в /proc"
 msgstr "killing what is invisible in /proc"
+
+msgid "удаляем по пути"
+msgstr "deleted by path"
+
+msgid "удалять файлы tmpfs отсюда — путь через /proc/<pid>/root: то же самое дерево, тот же RAM"
+msgstr "deleting tmpfs files from here goes through /proc/<pid>/root: the very same tree, the same RAM"
 
 msgid "удар по задаче, а не по номеру pid"
 msgstr "a strike at the task, not at a pid number"
@@ -297,9 +402,11 @@ msgstr "members: {} read out of {} · {}"
 msgid "участники: {} прочитано, {} — ни одного внутреннего номера не видно"
 msgstr "members: {} read, {} — not a single internal number is visible"
 
-msgid "это не «внутри чисто»"
-msgstr "this is not “clean inside”"
+msgid "чужая ФС — не наша RAM и не наша ответственность"
+msgstr "a foreign filesystem is not our RAM and not our responsibility"
+
+msgid "чужие ФС"
+msgstr "foreign filesystems"
 
 msgid "язык: {} ({}) · перевод {} из {}"
 msgstr "language: {} ({}) · translated {} of {}"
-
