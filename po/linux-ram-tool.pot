@@ -240,6 +240,10 @@ msgstr ""
 msgid "нужен CAP_SYS_NICE в init user namespace"
 msgstr ""
 
+#: src/tui.rs
+msgid "обновление только по r"
+msgstr ""
+
 #: src/view.rs
 msgid "ограничений нет"
 msgstr ""

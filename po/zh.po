@@ -197,6 +197,9 @@ msgstr "无数据"
 msgid "нужен CAP_SYS_NICE в init user namespace"
 msgstr "需要在 init user namespace 中的 CAP_SYS_NICE"
 
+msgid "обновление только по r"
+msgstr "仅按 r 刷新"
+
 msgid "ограничений нет"
 msgstr "没有限额"
 

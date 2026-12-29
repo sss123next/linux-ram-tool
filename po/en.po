@@ -192,6 +192,9 @@ msgstr "no data"
 msgid "нужен CAP_SYS_NICE в init user namespace"
 msgstr "CAP_SYS_NICE in the init user namespace is required"
 
+msgid "обновление только по r"
+msgstr "refresh only with r"
+
 msgid "ограничений нет"
 msgstr "no limits"
 

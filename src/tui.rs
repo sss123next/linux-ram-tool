@@ -133,6 +133,10 @@ pub struct App {
     /// состояниям разные подписи (и наоборот — смену языка без смены подписи, то
     /// есть экран, не перерисованный после `l`).
     pub lang: &'static str,
+    /// Откуда приходят данные. Меняет вид строки состояния: в ручном режиме экран
+    /// сам не обновится, и промолчать об этом — значит позволить залежавшемуся кадру
+    /// притворяться живым.
+    pub cadence: Cadence,
     pub engine: Engine,
     pub journal: Journal,
 }
@@ -208,6 +212,7 @@ impl App {
             win: None,
             theme,
             lang: crate::i18n::code(),
+            cadence: Cadence::default(),
             engine,
             journal: Journal::default(),
         }
@@ -508,7 +513,9 @@ impl App {
     ///
     /// Размер терминала входит в подпись: после ресайза обязан выйти новый кадр, даже
     /// если данные не шевельнулись. Тема — тоже: смена палитры меняет каждый пиксель,
-    /// оставив текстовую сетку прежней. Режим списка cgroup — тоже: он меняет порядок и состав рядов, ничего не трогая в снимке. Подпись строится по тем же данным, что и
+    /// оставив текстовую сетку прежней. Режим списка cgroup — тоже: он меняет порядок и состав рядов, ничего не трогая в снимке. Шаг опроса — тоже: ручной режим подписан в строке
+    /// состояния, и две картины с разными режимами не имеют права сойтись в одну
+    /// подпись. Подпись строится по тем же данным, что и
     /// экран, поэтому равные подписи обязаны давать равный экран — иначе «пропустить
     /// кадр» означало бы «потерять кадр» (`test_signature_agrees_with_the_rendered_screen`).
     pub fn frame_sig(&self, w: u16, h: u16) -> String {
@@ -516,7 +523,7 @@ impl App {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}\u{1}{}\u{1}cgs={}+{}\u{1}lang={}",
+            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}\u{1}{}\u{1}cgs={}+{}\u{1}lang={}\u{1}cad={}",
             self.plane.title(),
             self.sel,
             self.viewport,
@@ -526,6 +533,9 @@ impl App {
             self.cgroups.flat as u8,
             self.cgroups.folded.len(),
             self.lang,
+            self.cadence
+                .step()
+                .map_or_else(|| "manual".to_owned(), |d| format!("{d:?}")),
         );
         for line in view::summary_lines(&self.snap) {
             let _ = writeln!(s, "{line}\u{2}{:?}", line.tone);
@@ -1197,6 +1207,19 @@ fn draw(f: &mut Frame, app: &mut App) {
     let mut spans: Vec<Span> = Vec::new();
     // Подписи внизу описывают то, что на экране: открытое окно — это свои вкладки и
     // свои ступени, а не плоскости, которых под окном сейчас не видно.
+    // Ручной режим обязан быть видно без подсказки, и потому — в самом начале
+    // строки: без метки кадр, пролежавший с запуска, неотличим от живого, а
+    // молчаливое «всё обновляется» здесь враньё наравне с молчаливым нулём; в
+    // хвосте строки метку съела бы отсечка на узком терминале — ровно там, где она
+    // и нужна. Стиль как у выбранной вкладки: это факт о экране, а не справка.
+    if let Some(note) = app.cadence.note() {
+        spans.push(Span::styled(
+            format!(" {note} ·"),
+            Style::default()
+                .fg(th.header)
+                .add_modifier(th.header_modifier),
+        ));
+    }
     if let Some(w) = &app.win {
         for (i, t) in view::InsideTab::ALL.iter().enumerate() {
             let style = if *t == w.tab {
@@ -1283,12 +1306,62 @@ fn draw_frame(term: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> i
     Ok(())
 }
 
+/// Как часто цикл зовёт `App::refresh`. `Manual` — будильника нет вовсе: данные
+/// приходят только по `r`, и этот режим обязан быть подписан на экране, иначе
+/// залежавшийся кадр неотличим от живого.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cadence {
+    /// Опрос каждые `Duration`; на тишине шаг растягивает `backoff`.
+    Timed(Duration),
+    /// Только вручную (`r`): ни одного обхода `/proc` по будильнику.
+    Manual,
+}
+
+impl Default for Cadence {
+    fn default() -> Self {
+        Self::Timed(REFRESH)
+    }
+}
+
+impl Cadence {
+    /// Шаг таймера; `None` — будильника нет.
+    pub fn step(&self) -> Option<Duration> {
+        match self {
+            Self::Timed(d) => Some(*d),
+            Self::Manual => None,
+        }
+    }
+
+    /// Сколько спать в `event::poll`, пока ждём событие. Когда таймера нет, нельзя
+    /// просто отдать `poll` бесконечность: путь до `poll(2)` идёт через умножение
+    /// секунд на миллисекунды, и на таком значении он рискует переполниться.
+    fn poll_budget(&self, next: Option<Instant>, now: Instant) -> Duration {
+        match next {
+            Some(due) => due.saturating_duration_since(now),
+            None => POLL_SLICE,
+        }
+    }
+
+    /// Метка режима для строки состояния; `None`, когда экран ведёт себя так, как
+    /// все и ждут: таймер тикает, а `r` его просто ускоряет.
+    pub fn note(&self) -> Option<&'static str> {
+        match self {
+            Self::Timed(_) => None,
+            Self::Manual => Some(crate::t!("обновление только по r")),
+        }
+    }
+}
+
 /// Шаг live-обновления по умолчанию. `--refresh` перебивает его, а `--help` обязан
 /// называть это же число — за согласованностью следит тест в `main.rs`.
 pub const REFRESH: Duration = Duration::from_secs(10);
 /// Абсолютная полка расхождения: дальше минуты данные начинают отставать от
 /// реальности незаметно для пользователя.
 const REFRESH_MAX: Duration = Duration::from_secs(60);
+/// На сколько спит `event::poll`, когда будильника нет: одно пробуждение в секунду
+/// ничего не стоит, зато не зависит от того, как crossterm переносит бесконечность
+/// в миллисекунды `poll(2)`.
+const POLL_SLICE: Duration = Duration::from_secs(1);
 
 /// Пока кадр не меняется, обход `/proc` дорожает вдвое за пропуск (при шаге 10 с —
 /// 10→20→40→60): дороже обхода в цикле ничего нет, а платить ему за отсутствие
@@ -1304,16 +1377,20 @@ fn backoff(skips: u32, interval: Duration) -> Duration {
 /// Цикл рисует по событию, а не по будильнику: кадр выходит только когда подпись
 /// экрана изменилась. Таймер остался, но он обновляет данные, а не терминал, и на
 /// тихой машине растягивается вдвое за пропуск — до `REFRESH_MAX`, либо до самого
-/// `refresh`, если пользователь попросил шаг больше полки. `event::poll`
-/// возвращается на первой же клавише, поэтому отзывчивость от ожидания не страдает.
-pub fn run(theme: Theme, refresh: Duration) -> Result<()> {
+/// шага, если пользователь попросил его больше полки. `Cadence::Manual` выключает
+/// будильник совсем: данные придут только по `r`, и режим подписан в строке
+/// состояния. `event::poll` возвращается на первой же клавише, поэтому отзывчивость
+/// от ожидания не страдает.
+pub fn run(theme: Theme, cadence: Cadence) -> Result<()> {
     let mut app = App::with_theme(crate::ledger::snapshot()?, theme);
+    app.cadence = cadence;
     let mut term = setup()?;
     let mut last_sig = String::new();
     let mut skips = 0u32;
     // Первый снимок уже снят в `App::new`, поэтому следующий — через полный интервал,
     // а не немедленно: двойной обход `/proc` на старте был бы чистым расточительством.
-    let mut next = Instant::now() + refresh;
+    // В ручном режиме будильника нет вовсе — `next` так и остаётся `None`.
+    let mut next = cadence.step().map(|step| Instant::now() + step);
     let result = loop {
         let size = term.size()?;
         let sig = app.frame_sig(size.width, size.height);
@@ -1326,7 +1403,7 @@ pub fn run(theme: Theme, refresh: Duration) -> Result<()> {
         } else {
             skips += 1;
         }
-        let budget = next.saturating_duration_since(Instant::now());
+        let budget = cadence.poll_budget(next, Instant::now());
         if event::poll(budget)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
@@ -1340,17 +1417,21 @@ pub fn run(theme: Theme, refresh: Duration) -> Result<()> {
                     }
                     // Интерес к машине вернулся: не растягиваем опрос.
                     skips = 0;
-                    next = Instant::now() + refresh;
+                    next = cadence.step().map(|step| Instant::now() + step);
                 }
                 Event::Resize(_, _) => {}
                 _ => {}
             }
         }
-        if Instant::now() >= next {
+        if next.is_some_and(|due| Instant::now() >= due) {
             if let Err(e) = app.refresh() {
                 app.status = format!("ошибка обновления: {e}");
             }
-            next = Instant::now() + backoff(skips, refresh);
+            // Сюда заходим, только когда будильник есть: в ручном режиме `next` —
+            // `None`, и данные двигает исключительно `r`.
+            next = cadence
+                .step()
+                .map(|step| Instant::now() + backoff(skips, step));
         }
     };
     teardown(&mut term);
@@ -1916,6 +1997,46 @@ mod tests {
             backoff(99, Duration::from_secs(120)),
             Duration::from_secs(120),
             "полка не имеет права звать нас раньше настроенного шага"
+        );
+    }
+
+    /// Ручной режим обязан быть подписан на экране и в подписи кадра: без метки
+    /// кадр, пролежавший с запуска, неотличим от живого. В таймерном режиме метки
+    /// быть не должно — иначе она обесценится и перестанет что-либо значить.
+    #[test]
+    fn test_manual_cadence_is_announced_and_timed_is_not() {
+        assert_eq!(Cadence::default().step(), Some(REFRESH));
+        assert_eq!(
+            Cadence::Manual.step(),
+            None,
+            "у ручного режима будильника нет"
+        );
+        assert_eq!(
+            Cadence::Timed(Duration::from_secs(4))
+                .poll_budget(None, Instant::now() - Duration::from_secs(9)),
+            POLL_SLICE,
+            "без будильника poll спит долькой, а не бесконечностью"
+        );
+
+        let mut a = app();
+        assert!(a.cadence.note().is_none(), "таймерный режим молчит честно");
+        let shot = screen(&mut a, 200, 24);
+        assert!(
+            !shot.contains("только по r"),
+            "в таймерном режиме метки на экране нет"
+        );
+        let timed_sig = a.frame_sig(200, 24);
+
+        a.cadence = Cadence::Manual;
+        let shot = screen(&mut a, 200, 24);
+        assert!(
+            shot.contains("только по r"),
+            "ручной режим обязан быть подписан в строке состояния: {shot}"
+        );
+        assert_ne!(
+            a.frame_sig(200, 24),
+            timed_sig,
+            "режим обязан входить в подпись кадра, иначе экран не перерисуется"
         );
     }
 

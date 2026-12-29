@@ -6,6 +6,7 @@ use clap::Parser;
 use linux_ram_tool::control::{Action, Engine, Journal};
 use linux_ram_tool::i18n;
 use linux_ram_tool::theme::{Theme, ThemeName};
+use linux_ram_tool::tui::Cadence;
 
 /// Формат `--act`: `вид:цель[:число]`.
 const ACT_HELP: &str = "kill|term|stop|cont|chill|pageout:<pid> | reap:<pid> | shm:<shmid> | \
@@ -14,8 +15,10 @@ const ACT_HELP: &str = "kill|term|stop|cont|chill|pageout:<pid> | reap:<pid> | s
 
 /// Текст помощи `--refresh` живёт константой, чтобы тест сверил обещанное в `--help`
 /// с шагом, который действительно стоит в `tui`.
-const REFRESH_HELP: &str = "Интервал live-обновления снапшота в TUI, сек (по умолчанию 10; на \
-                            тишине опрос растягивается вдвое за пропуск, но не дальше минуты)";
+const REFRESH_HELP: &str =
+    "Интервал live-обновления снапшота в TUI, сек, либо `manual` — обновлять \
+                            только по `r` (по умолчанию 10; на тишине опрос растягивается вдвое \
+                            за пропуск, но не дальше минуты)";
 
 #[derive(Parser)]
 #[command(about = "RAM monitoring and management — full accounting ledger")]
@@ -34,8 +37,13 @@ struct Cli {
     journal: Option<PathBuf>,
     /// См. `REFRESH_HELP`. Принимается только для TUI: в `--json` и `--act` снимок
     /// снимается один раз, и интервала там нет.
-    #[arg(long, value_name = "СЕК", value_parser = parse_refresh, help = REFRESH_HELP)]
-    refresh: Option<u64>,
+    #[arg(
+        long,
+        value_name = "СЕК|manual",
+        value_parser = parse_refresh,
+        help = REFRESH_HELP
+    )]
+    refresh: Option<Cadence>,
     /// Палитра TUI: edge | dark | light (переключается на `t`).
     #[arg(long, value_name = "ТЕМА", default_value = "edge", value_parser = parse_theme)]
     theme: ThemeName,
@@ -70,36 +78,42 @@ fn parse_theme(s: &str) -> Result<ThemeName, String> {
         .map_err(|_| format!("ждём одно из: {}", ThemeName::list()))
 }
 
-/// Ноль не принимается: «0 секунд» — это не «максимально живо», а обход `/proc` без
-/// паузы, и увидеть это пользователь обязан в отказе словами, а не в висящем
-/// интерфейсе. Дробных секунд нет: обход `/proc` на сотнях процессов всё равно
-/// дольше десятой доли, а мнимая точность была бы обещанием, которое мы не держим.
-fn parse_refresh(s: &str) -> Result<u64, String> {
+/// `manual` — обновление только по `r`; число — шаг опроса в секундах. Ноль не
+/// принимается: «0 секунд» — это не «максимально живо», а обход `/proc` без паузы,
+/// и увидеть это пользователь обязан в отказе словами, а не в висящем интерфейсе.
+/// Для «не обновлять самому» есть `manual`, а не магический ноль: у нуля уже есть
+/// прочтение «без паузы», и владеть двумя смыслами одному символу — способ соврать.
+/// Дробных секунд нет: обход `/proc` на сотнях процессов всё равно дольше десятой
+/// доли, а мнимая точность была бы обещанием, которое мы не держим.
+fn parse_refresh(s: &str) -> Result<Cadence, String> {
     let value = s.trim();
+    if value.eq_ignore_ascii_case("manual") {
+        return Ok(Cadence::Manual);
+    }
     let secs = value
         .parse::<u64>()
-        .map_err(|_| format!("ждём целое число секунд больше нуля, а не «{value}»"))?;
+        .map_err(|_| format!("ждём «manual» или целое число секунд больше нуля, а не «{value}»"))?;
     if secs == 0 {
         return Err(
             "0 секунд — это не интервал: обход /proc без паузы съест процессор, а свежее данные \
-             от этого не станут"
+             от этого не станут; чтобы не обновлялось само — --refresh manual"
                 .to_owned(),
         );
     }
-    Ok(secs)
+    Ok(Cadence::Timed(Duration::from_secs(secs)))
 }
 
-/// Интервал имеет смысл только там, где есть цикл: в `--json` и `--act` снимок
+/// Расхождение имеет смысл только там, где есть цикл: в `--json` и `--act` снимок
 /// снимается один раз. Молча проигнорированный флаг врёт в ту же сторону, что и
 /// молчаливый ноль, поэтому отказ называется словами.
-fn refresh_interval(refresh: Option<u64>, interactive: bool) -> Result<Option<Duration>> {
+fn cadence(refresh: Option<Cadence>, interactive: bool) -> Result<Cadence> {
     match (refresh, interactive) {
         (Some(_), false) => bail!(
             "--refresh работает только в TUI: в --json и --act снимок снимается один раз, \
              интервала нет"
         ),
-        (Some(secs), true) => Ok(Some(Duration::from_secs(secs))),
-        (None, _) => Ok(None),
+        (Some(c), true) => Ok(c),
+        (None, _) => Ok(Cadence::default()),
     }
 }
 
@@ -166,7 +180,7 @@ fn main() -> Result<()> {
     i18n::configure(&cli.lang);
     // Флаг-призрак не имеет права притворяться исполненным, поэтому интервал
     // спрашивается до развилки, где он уже ничего не значит.
-    let refresh = refresh_interval(cli.refresh, !cli.json && cli.act.is_none())?;
+    let cadence = cadence(cli.refresh, !cli.json && cli.act.is_none())?;
     if cli.json {
         println!(
             "{}",
@@ -194,10 +208,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    linux_ram_tool::tui::run(
-        Theme::of(cli.theme),
-        refresh.unwrap_or(linux_ram_tool::tui::REFRESH),
-    )?;
+    linux_ram_tool::tui::run(Theme::of(cli.theme), cadence)?;
     Ok(())
 }
 
@@ -351,19 +362,40 @@ mod tests {
         }
     }
 
-    /// `--refresh` — настоящий флаг, а не украшение: принимает только положительное
-    /// число секунд, живёт только в TUI и обещает в `--help` ровно тот шаг, который
-    /// стоит в коде, а не тот, что был на момент правки строки помощи.
+    /// `--refresh` — настоящий флаг, а не украшение: принимает положительное число
+    /// секунд или `manual`, живёт только в TUI и обещает в `--help` ровно тот шаг,
+    /// который стоит в коде, а не тот, что был на момент правки строки помощи.
     #[test]
     fn test_refresh_flag_is_positive_tui_only_and_agrees_with_help() {
-        assert_eq!(parse_refresh("10").unwrap(), 10);
-        assert_eq!(parse_refresh(" 5 ").unwrap(), 5, "пробел — не опечатка");
+        assert_eq!(
+            parse_refresh("10").unwrap(),
+            Cadence::Timed(Duration::from_secs(10))
+        );
+        assert_eq!(
+            parse_refresh(" 5 ").unwrap(),
+            Cadence::Timed(Duration::from_secs(5)),
+            "пробел — не опечатка"
+        );
+        assert_eq!(
+            parse_refresh("MANUAL").unwrap(),
+            Cadence::Manual,
+            "регистр — дело флага, как у темы и языка"
+        );
         assert!(
             parse_refresh("0").is_err(),
             "ноль секунд — это гонка по /proc, а не интервал"
         );
+        let err = parse_refresh("0").unwrap_err();
+        assert!(
+            err.contains("manual"),
+            "отказ обязан подсказать честный способ не обновлять самому: {err}"
+        );
         assert!(parse_refresh("полсекунды").is_err());
         assert!(parse_refresh("-1").is_err());
+        assert!(
+            parse_refresh("автоматом").is_err(),
+            "выдуманных режимов нет"
+        );
 
         let secs = linux_ram_tool::tui::REFRESH.as_secs().to_string();
         assert!(
@@ -372,16 +404,17 @@ mod tests {
         );
 
         assert_eq!(
-            refresh_interval(Some(5), true).unwrap(),
-            Some(Duration::from_secs(5))
+            cadence(Some(Cadence::Manual), true).unwrap(),
+            Cadence::Manual
         );
-        assert_eq!(refresh_interval(None, true).unwrap(), None);
         assert_eq!(
-            refresh_interval(None, false).unwrap(),
-            None,
-            "без флага ни один режим ничего не обязан объяснять"
+            cadence(None, true).unwrap(),
+            Cadence::default(),
+            "без флага — шаг из кода, а не догадка"
         );
-        let err = refresh_interval(Some(5), false).unwrap_err().to_string();
+        let err = cadence(Some(Cadence::Manual), false)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("--json") && err.contains("--act"),
             "отказ обязан назвать режимы, где интервала нет: {err}"

@@ -4,10 +4,11 @@
 
 **用 Rust 编写的 Linux 内存全量记账:收支是对得上的,不是「应该对得上」。**
 
-状态:**可用的程序**(2026 年 12 月)。`src/` 中共 14 841 行 Rust,其中
-4 605 行是测试;240 个测试(lib 232 个 + 二进制 8 个),
+状态:**可用的程序**(2026 年 12 月)。`src/` 中共 14 995 行 Rust,其中
+4 663 行是测试;241 个测试(lib 233 个 + 二进制 8 个),
 `nix develop --command cargo build` 可以构建。TUI 里六个平面,给脚本用的
-`--json`,执行动作的 `--act`,可调的轮询步长 (`--refresh`),三种界面语言。
+`--json`,执行动作的 `--act`,可调的轮询步长 (`--refresh`,到 `manual` —只按按钮刷新),
+三种界面语言。
 
 不藏私:这个程序**负责算清楚并提出建议,不负责替你动手**。任何动作都要二次上膛
 (`c` 按两下)或 `--apply`,每一次拒绝都用文字说出理由,而不是沉默。有些东西它
@@ -104,7 +105,9 @@ namespace 逐个 `setns` → `chroot("/")` → `exec`,并配有保证「与 sess
 秒,到此为止:再往下数字就开始悄悄地落后,而悄悄落后的数字比刷新得少的界面更糟。
 定时器不会比设定的步长更勤,`0` 不接受(没有停顿地扫 `/proc` 不是「更实时」,是烧
 CPU);`--json` 和 `--act` 里根本没有步长——那里只拍一次,所以 `--refresh` 在那里用
-文字拒绝,而不是默默不理。没有配置文件:只有参数和按键,`~/.config` 里什么都不读。第 5 档
+文字拒绝,而不是默默不理。还有一个模式:`--refresh manual`——定时器根本没有,不按键就
+一次 `/proc` 都不扫,数据只来自 `r`;模式在状态行上有署名,否则躺了一整轮的旧画面
+和活画面无法区分。没有配置文件:只有参数和按键,`~/.config` 里什么都不读。第 5 档
 (`oom_score_adj`)不做——没有活的 `oom_score_adj_min`,承诺就无法兑现;把进程迁移进
 自己的子 cgroup(第 6 档)是有意不实现,尽管在委派出来的子树里这已经可行。动作不
 碰盲区:那里根本没有 `cgroup.kill` 这个文件。
@@ -123,6 +126,7 @@ $CARGO_TARGET_DIR/release/linux-ram-tool            # TUI,不要求 root
 ```console
 $ linux-ram-tool --json | jq '.balance'      # 机器可读快照(永不本地化)
 $ linux-ram-tool --refresh 5                 # TUI:每 5 秒轮询一次(默认 10)
+$ linux-ram-tool --refresh manual            # TUI:一次都不自动轮询,数据只来自 r
 $ linux-ram-tool --act stop:4242             # dry-run:先展示意图
 $ linux-ram-tool --act stop:4242 --apply     # 真正执行同一件事
 $ linux-ram-tool --act high:/sys/fs/cgroup/user.slice:512 --apply
@@ -145,7 +149,7 @@ dry-run: ничего не изменено; повторите с --apply
 | `i` / `Enter` | 选中行的详细信息 |
 | `e`(namespaces) | 领域窗口:该领域的进程与它的寻址 |
 | `Esc` | 从窗口回到列表——不是退出程序 |
-| `r` | 刷新快照 |
+| `r` | 刷新快照(`--refresh manual` 下是唯一途径) |
 | `d` | dry-run ↔ armed |
 | `c` → `c` | 给动作上膛,第二次按下才执行 |
 | `u` | 撤销已上膛的动作 |
@@ -175,7 +179,7 @@ dry-run: ничего не изменено; повторите с --apply
 CARGO_TARGET_DIR=/tmp/linux-ram-tool-target nix develop --command cargo test
 ```
 
-**240 个测试,不需要 root、不需要网络也是绿的**(lib 232 个 + 二进制 8 个)——从带
+**241 个测试,不需要 root、不需要网络也是绿的**(lib 233 个 + 二进制 8 个)——从带
 ` (deleted)` 后缀的 `/proc/<pid>/cgroup` 解析与树形折叠,到从翻译目录自己的文件头里
 取出的复数公式。门禁还包括 `cargo clippy --all-targets -- -D warnings` 与
 `cargo fmt --check`。活的 TUI 另外验:二进制在**自己的** tmux socket 里跑真实的
@@ -185,7 +189,7 @@ CARGO_TARGET_DIR=/tmp/linux-ram-tool-target nix develop --command cargo test
 
 源语言是**俄语**,目录条目的键就是那句俄文原文:没翻译的短语原样打印,因此没做完
 的目录在物理上不可能歪曲输出。`ru` / `en` / `zh`(中文一个复数形式,而不是三个),
-模板里 87 条短语,覆盖率就印在切换按键旁边。`--json` 永不本地化;拒绝前缀 `отказ`
+模板里 88 条短语,覆盖率就印在切换按键旁边。`--json` 永不本地化;拒绝前缀 `отказ`
 不翻译——读它的是 `main.rs`,它据此决定返回码。细节见 [po/README.md](po/README.md)。
 
 ## 许可
