@@ -80,6 +80,26 @@ msgstr ""
 msgid "PSS-разрез по доменам (не слагаемое баланса); «держит» = PSS + tmpfs домена, tmpfs по доменам не складываются; ⧉ — видна не из одного домена · {} доменов"
 msgstr ""
 
+#: src/control.rs
+msgid "RAM не меняет: снимает заморозку"
+msgstr ""
+
+#: src/control.rs
+msgid "RAM не меняет: только смотрим изнутри, мир не трогаем"
+msgstr ""
+
+#: src/control.rs
+msgid "RAM не освобождает: только останавливает рост"
+msgstr ""
+
+#: src/control.rs
+msgid "RAM сразу не освобождает: страницы уходят в хвост LRU, под давлением"
+msgstr ""
+
+#: src/control.rs
+msgid "RMID: страницы уйдут после отсоединения всех держателей"
+msgstr ""
+
 #: src/tui.rs
 msgid "dry-run ↔ боевой режим"
 msgstr ""
@@ -212,6 +232,18 @@ msgstr ""
 msgid "в каталоге нет записей"
 msgstr ""
 
+#: src/control.rs
+msgid "вернёт занятое поддеревом, когда держатели закроют fd"
+msgstr ""
+
+#: src/control.rs
+msgid "вернёт занятое файлом, когда держатели закроют fd"
+msgstr ""
+
+#: src/control.rs
+msgid "вернёт ровно размер удалённых файлов"
+msgstr ""
+
 #: src/view.rs
 msgid "взведено и не исполнено"
 msgstr ""
@@ -244,6 +276,10 @@ msgstr ""
 msgid "внутри"
 msgstr ""
 
+#: src/control.rs
+msgid "возвращает до указанного объёма, платит CPU"
+msgstr ""
+
 #: src/view.rs
 msgid "возможность"
 msgstr ""
@@ -258,6 +294,10 @@ msgstr ""
 
 #: src/view.rs
 msgid "всего"
+msgstr ""
+
+#: src/control.rs
+msgid "выгружает приватные страницы в swap, mlocked не трогает"
 msgstr ""
 
 #: src/view.rs
@@ -476,6 +516,10 @@ msgstr ""
 msgid "обновление только по r"
 msgstr ""
 
+#: src/tui.rs
+msgid "обновлено: {} процессов"
+msgstr ""
+
 #: src/view.rs
 msgid "обратимо"
 msgstr ""
@@ -494,6 +538,14 @@ msgstr ""
 
 #: src/view.rs
 msgid "одна tmpfs в двух точках — одна память; строка одна, и сумма от этого не меняется"
+msgstr ""
+
+#: src/control.rs
+msgid "освободит PSS и призраков безвозвратно"
+msgstr ""
+
+#: src/control.rs
+msgid "освободит всё, если процесс согласен умереть от SIGTERM"
 msgstr ""
 
 #: src/view.rs
@@ -680,6 +732,10 @@ msgstr ""
 msgid "список не прочитан"
 msgstr ""
 
+#: src/control.rs
+msgid "сразу не сбрасывает: прирост уходит в reclaim, OOM не вызывает"
+msgstr ""
+
 #: src/view.rs
 msgid "срез: пересекается с другими строками, в «посчитано» не входит"
 msgstr ""
@@ -726,6 +782,10 @@ msgstr ""
 
 #: src/view.rs
 msgid "убийство невидимых в /proc"
+msgstr ""
+
+#: src/control.rs
+msgid "убьёт все процессы cgroup, включая невидимые в /proc"
 msgstr ""
 
 #: src/view.rs

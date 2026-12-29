@@ -596,3 +596,48 @@ msgstr "steps in the journal"
 
 msgid "язык: {} ({}) · перевод {} из {}"
 msgstr "language: {} ({}) · translated {} of {}"
+
+msgid "RAM не освобождает: только останавливает рост"
+msgstr "does not free RAM: only stops the growth"
+
+msgid "RAM не меняет: снимает заморозку"
+msgstr "RAM unchanged: lifts the freeze"
+
+msgid "сразу не сбрасывает: прирост уходит в reclaim, OOM не вызывает"
+msgstr "does not release instantly: the gain goes to reclaim, does not trigger OOM"
+
+msgid "возвращает до указанного объёма, платит CPU"
+msgstr "returns up to the specified amount, costs CPU"
+
+msgid "RAM сразу не освобождает: страницы уходят в хвост LRU, под давлением"
+msgstr "RAM not freed immediately: pages go to the LRU tail, waiting for pressure"
+
+msgid "выгружает приватные страницы в swap, mlocked не трогает"
+msgstr "unloads private pages to swap, leaves mlocked alone"
+
+msgid "вернёт ровно размер удалённых файлов"
+msgstr "returns exactly the size of deleted files"
+
+msgid "вернёт занятое файлом, когда держатели закроют fd"
+msgstr "returns the space held by the file when holders close their fds"
+
+msgid "вернёт занятое поддеревом, когда держатели закроют fd"
+msgstr "returns the space held by the subtree when holders close their fds"
+
+msgid "RMID: страницы уйдут после отсоединения всех держателей"
+msgstr "RMID: pages go away after all holders detach"
+
+msgid "RAM не меняет: только смотрим изнутри, мир не трогаем"
+msgstr "RAM unchanged: only peering in, not touching the world"
+
+msgid "освободит всё, если процесс согласен умереть от SIGTERM"
+msgstr "frees everything if the process agrees to die by SIGTERM"
+
+msgid "освободит PSS и призраков безвозвратно"
+msgstr "frees PSS and ghosts irrevocably"
+
+msgid "убьёт все процессы cgroup, включая невидимые в /proc"
+msgstr "kills all processes in the cgroup, including those invisible in /proc"
+
+msgid "обновлено: {} процессов"
+msgstr "updated: {} processes"

@@ -173,27 +173,37 @@ impl Action {
     pub fn effect(&self) -> &'static str {
         match self {
             Action::Stop { .. } | Action::FreezeCgroup { .. } => {
-                "RAM не освобождает: только останавливает рост"
+                t!("RAM не освобождает: только останавливает рост")
             }
-            Action::Resume { .. } | Action::ThawCgroup { .. } => "RAM не меняет: снимает заморозку",
+            Action::Resume { .. } | Action::ThawCgroup { .. } => {
+                t!("RAM не меняет: снимает заморозку")
+            }
             Action::CapMemoryHigh { .. } => {
-                "сразу не сбрасывает: прирост уходит в reclaim, OOM не вызывает"
+                t!("сразу не сбрасывает: прирост уходит в reclaim, OOM не вызывает")
             }
-            Action::Reclaim { .. } => "возвращает до указанного объёма, платит CPU",
+            Action::Reclaim { .. } => t!("возвращает до указанного объёма, платит CPU"),
             Action::Chill { .. } => {
-                "RAM сразу не освобождает: страницы уходят в хвост LRU, под давлением"
+                t!("RAM сразу не освобождает: страницы уходят в хвост LRU, под давлением")
             }
-            Action::Pageout { .. } => "выгружает приватные страницы в swap, mlocked не трогает",
-            Action::ReapGhosts { .. } => "вернёт ровно размер удалённых файлов",
-            Action::RemoveTmpfsFile { .. } => "вернёт занятое файлом, когда держатели закроют fd",
+            Action::Pageout { .. } => t!("выгружает приватные страницы в swap, mlocked не трогает"),
+            Action::ReapGhosts { .. } => t!("вернёт ровно размер удалённых файлов"),
+            Action::RemoveTmpfsFile { .. } => {
+                t!("вернёт занятое файлом, когда держатели закроют fd")
+            }
             Action::RemoveTmpfsTree { .. } => {
-                "вернёт занятое поддеревом, когда держатели закроют fd"
+                t!("вернёт занятое поддеревом, когда держатели закроют fd")
             }
-            Action::RemoveShm { .. } => "RMID: страницы уйдут после отсоединения всех держателей",
-            Action::Enter { .. } => "RAM не меняет: только смотрим изнутри, мир не трогаем",
-            Action::Terminate { .. } => "освободит всё, если процесс согласен умереть от SIGTERM",
-            Action::Kill { .. } => "освободит PSS и призраков безвозвратно",
-            Action::KillCgroup { .. } => "убьёт все процессы cgroup, включая невидимые в /proc",
+            Action::RemoveShm { .. } => {
+                t!("RMID: страницы уйдут после отсоединения всех держателей")
+            }
+            Action::Enter { .. } => {
+                t!("RAM не меняет: только смотрим изнутри, мир не трогаем")
+            }
+            Action::Terminate { .. } => {
+                t!("освободит всё, если процесс согласен умереть от SIGTERM")
+            }
+            Action::Kill { .. } => t!("освободит PSS и призраков безвозвратно"),
+            Action::KillCgroup { .. } => t!("убьёт все процессы cgroup, включая невидимые в /proc"),
         }
     }
 
@@ -1763,6 +1773,87 @@ mod tests {
         assert!(Action::Kill { pid: 1 }.effect().contains("безвозвратно"));
         let p = Pending::Staged(Action::Stop { pid: 1 }).prompt(true);
         assert!(p.contains("dry-run") && p.contains("не освобождает"), "{p}");
+    }
+
+    /// Клавиши `?` и карта: проверяем только что `?` живёт и возвращает `true`
+    /// без ошибки — её карта растёт в `draw()`, не в клавишах.
+    #[test]
+    fn test_effect_is_translated_in_en() {
+        let _lock = crate::i18n::lock_language();
+        assert!(
+            crate::i18n::set("en"),
+            "английский каталог обязан собираться"
+        );
+        for (action, expected) in [
+            (Action::Stop { pid: 1 } as Action, "free"),
+            (
+                Action::FreezeCgroup {
+                    path: "/sys/fs/cgroup/x".into(),
+                },
+                "free",
+            ),
+            (Action::Resume { pid: 1 }, "lifts"),
+            (
+                Action::ThawCgroup {
+                    path: "/sys/fs/cgroup/x".into(),
+                },
+                "lifts",
+            ),
+            (
+                Action::CapMemoryHigh {
+                    path: "/sys/fs/cgroup/x".into(),
+                    kb: Some(1),
+                },
+                "reclaim",
+            ),
+            (
+                Action::Reclaim {
+                    path: "/sys/fs/cgroup/x".into(),
+                    kb: 1,
+                },
+                "returns",
+            ),
+            (Action::Chill { pid: 1 }, "tail"),
+            (Action::Pageout { pid: 1 }, "mlocked"),
+            (Action::ReapGhosts { pid: 1 }, "deleted"),
+            (
+                Action::RemoveTmpfsFile {
+                    at: du::Place::Ours,
+                    path: "/dev/shm/x".into(),
+                    want: None,
+                },
+                "holders",
+            ),
+            (
+                Action::RemoveTmpfsTree {
+                    at: du::Place::Ours,
+                    path: "/dev/shm/x".into(),
+                    want: None,
+                },
+                "holders",
+            ),
+            (Action::RemoveShm { shmid: 1 }, "RMID"),
+            (Action::Enter { pid: 1 }, "peering"),
+            (Action::Terminate { pid: 1 }, "SIGTERM"),
+            (Action::Kill { pid: 1 }, "irrevocably"),
+            (
+                Action::KillCgroup {
+                    path: "/sys/fs/cgroup/x".into(),
+                },
+                "invisible",
+            ),
+        ] {
+            let eff = action.effect();
+            assert!(
+                eff.contains(expected),
+                "effect {eff:?} не содержит {expected:?} для {action:?}"
+            );
+            assert!(
+                !eff.chars()
+                    .any(|c| matches!(c, '\u{0400}'..='\u{04FF}' | '\u{0500}'..='\u{052F}')),
+                "effect {eff:?} содержит кириллицу для {action:?}"
+            );
+        }
     }
 
     /// Обратимость заявляется только там, где она есть.

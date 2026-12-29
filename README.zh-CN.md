@@ -4,8 +4,8 @@
 
 **用 Rust 编写的 Linux 内存全量记账:收支是对得上的,不是「应该对得上」。**
 
-状态:**可用的程序**(2026 年 12 月)。`src/` 中共 19 350 行 Rust,其中
-7 307 行是测试;274 个测试(lib 266 个 + 二进制 8 个),
+状态:**可用的程序**(2026 年 12 月)。`src/` 中共 19 396 行 Rust,其中
+7 343 行是测试;275 个测试(lib 267 个 + 二进制 8 个),
 `nix develop --command cargo build` 可以构建。TUI 里六个平面,给脚本用的
 `--json`,执行动作的 `--act`,可调的轮询步长 (`--refresh`,到 `manual` —只按按钮刷新),
 三种界面语言。
@@ -218,7 +218,7 @@ tmpfs」标签页用的是同一套 `du::Browser`、`view::du_table` 和
 CARGO_TARGET_DIR=/tmp/linux-ram-tool-target nix develop --command cargo test
 ```
 
-**274 个测试,不需要 root、不需要网络也是绿的**(lib 266 个 + 二进制 8 个)——从带
+**275 个测试,不需要 root、不需要网络也是绿的**(lib 267 个 + 二进制 8 个)——从带
 ` (deleted)` 后缀的 `/proc/<pid>/cgroup` 解析与树形折叠,到从翻译目录自己的文件头里
 取出的复数公式。门禁还包括 `cargo clippy --all-targets -- -D warnings` 与
 `cargo fmt --check`。活的 TUI 另外验:二进制在**自己的** tmux socket 里跑真实的
@@ -228,7 +228,7 @@ CARGO_TARGET_DIR=/tmp/linux-ram-tool-target nix develop --command cargo test
 
 源语言是**俄语**,目录条目的键就是那句俄文原文:没翻译的短语原样打印,因此没做完
 的目录在物理上不可能歪曲输出。`ru` / `en` / `zh`(中文一个复数形式,而不是三个),
-模板里 187 条短语,覆盖率就印在切换按键旁边。`--json` 永不本地化;拒绝前缀 `отказ`
+模板里 202 条短语,覆盖率就印在切换按键旁边。`--json` 永不本地化;拒绝前缀 `отказ`
 不翻译——读它的是 `main.rs`,它据此决定返回码。细节见 [po/README.md](po/README.md)。
 
 ## 许可

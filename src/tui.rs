@@ -1583,7 +1583,7 @@ impl App {
         self.clamp_sel(rows);
         // Причина закрытия важнее рутинного «обновлено»: проглотив её, мы оставили бы
         // пользователя с окном, которое просто пропало.
-        let done = format!("обновлено: {} процессов", self.snap.owners.processes.len());
+        let done = crate::t!("обновлено: {} процессов", self.snap.owners.processes.len());
         match closed {
             Some(why) => self.say(format!("окно закрыто: {why} · {done}"), Tone::Warn),
             None => self.say(done, Tone::Ok),
