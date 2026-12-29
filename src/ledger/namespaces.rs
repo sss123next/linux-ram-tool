@@ -21,6 +21,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 use super::cgroup;
+use super::inside;
 use super::processes::ProcMem;
 
 /// Типы namespace, которые ядро показывает в nsfs (`man 7 namespaces`).
@@ -190,7 +191,7 @@ fn key(handles: &[(&'static str, u64)]) -> Vec<u64> {
 }
 
 /// Домен изоляции: множество процессов, видящих ровно один и тот же набор миров.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct NsDomain {
     pub ids: Vec<u64>,
     /// Тип → inode лидера: чтобы показать, **чем именно** домен отличается от нашего.
@@ -214,6 +215,50 @@ pub struct NsDomain {
     pub differs: Vec<&'static str>,
     /// Куда charge'ится память домена (по `cgroup.procs`, а не по нарисованному пути).
     pub cgroup: Option<String>,
+    /// RAM уникальных tmpfs, видимых изнутри домена (`major:minor`, bind — один раз).
+    /// `None` — `mountinfo` домена не прочитан: это **не** «tmpfs нет», и сортировать
+    /// такой домен по нулю значит переврать порядок.
+    pub tmpfs_kb: Option<u64>,
+    /// Сколько volatile-суперблоков видно из домена.
+    pub tmpfs_mounts: usize,
+    /// Из них тех, чей размер не отдали: цифра домена — оценка снизу.
+    pub tmpfs_blind: usize,
+    /// Занято на суперблоках, которые видны не из одного домена. Это та часть
+    /// `tmpfs_kb`, которую ряд только видит: складывать её по строкам нельзя, и без
+    /// этой цифры пять доменов клядутся одними и теми же гигабайтами.
+    pub tmpfs_shared_kb: u64,
+    /// Почему tmpfs не прочитана вовсе — названа словами, а не молчанием.
+    pub tmpfs_err: Option<String>,
+}
+
+impl NsDomain {
+    /// Сколько домен реально держит: PSS участников + RAM его tmpfs. Порядок строк
+    /// плоскости — по этому числу, потому что tmpfs живёт в домене даже тогда, когда
+    /// ни один процесс её больше не маппит: файл лежит, память занята.
+    ///
+    /// Это **оценка снизу**: неизмеренная tmpfs сюда не входит, и обязано быть сказано
+    /// рядом (`held_is_floor`). И это **оценка сверху** по пересчёту: тот же shmem
+    /// учтён и в PSS держателя, и в tmpfs целиком. Колонку поэтому нельзя складывать
+    /// по доменам — одна tmpfs, видимая из нескольких миров, это одна память.
+    pub fn held_kb(&self) -> u64 {
+        self.pss_kb.saturating_add(self.tmpfs_kb.unwrap_or(0))
+    }
+
+    /// Ряд обязан произнести «минимум»: tmpfs не прочитана, её часть не отдала
+    /// `statvfs`, или кто-то из участников не отдал `smaps_rollup`.
+    pub fn held_is_floor(&self) -> bool {
+        self.tmpfs_err.is_some() || self.tmpfs_blind > 0 || self.unmeasured > 0
+    }
+}
+
+/// Порядок строк плоскости: по удерживаемому; PSS разрешает только ничью. Вынесено
+/// из `collect`, чтобы компаратор можно было проверить на двух доменах, а не на живом
+/// `/proc`, где нужной пары может и не найтись.
+fn rank(a: &NsDomain, b: &NsDomain) -> std::cmp::Ordering {
+    b.held_kb()
+        .cmp(&a.held_kb())
+        .then(b.pss_kb.cmp(&a.pss_kb))
+        .then(a.leader.cmp(&b.leader))
 }
 
 /// Что мы увидели про namespaces. Память здесь не учитывается во второй раз.
@@ -247,6 +292,12 @@ pub struct Report {
     /// Сколько процессов в дереве cgroup не видны нам вовсе (нули в `cgroup.procs`):
     /// память их известна, а процессов — нет. Обратная сторона той же медали.
     pub invisible_in_cgroups: usize,
+    /// RAM tmpfs по **уникальным суперблокам** всех доменов: одна tmpfs, видимая из
+    /// нескольких миров, учтена один раз. Она потому и отдельное поле, что не равна
+    /// сумме колонки tmpfs по строкам — складывать её по доменам нельзя.
+    pub tmpfs_distinct_kb: u64,
+    /// Доменов, чья tmpfs не прочитана вовсе: их вклад в `tmpfs_distinct_kb` неизвестен.
+    pub tmpfs_blind_domains: usize,
 }
 
 /// inode типа у данного набора handles; `None` — типа нет (не прочитан).
@@ -362,10 +413,58 @@ pub fn collect(
                 differs: differs_from(&our_ns.handles, &handles),
                 handles,
                 cgroup: owners.get(&leader).cloned(),
+                tmpfs_kb: None,
+                tmpfs_mounts: 0,
+                tmpfs_blind: 0,
+                tmpfs_shared_kb: 0,
+                tmpfs_err: None,
             }
         })
         .collect();
-    domains.sort_by(|a, b| b.pss_kb.cmp(&a.pss_kb).then(a.leader.cmp(&b.leader)));
+
+    // tmpfs внутри домена. Её обязан измерять сам домен: `/proc/<лидер>/mountinfo`
+    // показывает именно его мир, а не наш. Дёшево — `mountinfo` + `statvfs`, без
+    // обхода каталогов (он в drill-down'е, где за него платят по `e`).
+    let mut tmpfs_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    // Сколько доменов видят суперблок: `/dev/shm` общего предка торчит в каждом
+    // песочнице, и ряд, который её держит, обязан отличаться от ряда, который её
+    // только видит, — иначе пять строк клядутся одними и теми же гигабайтами.
+    let mut tmpfs_seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut measured: Vec<Vec<(String, u64)>> = Vec::with_capacity(domains.len());
+    let mut tmpfs_blind_domains = 0usize;
+    for d in &mut domains {
+        match inside::volatile_footprint(d.leader) {
+            Ok(fp) => {
+                d.tmpfs_kb = Some(fp.measured.iter().map(|(_, kb)| *kb).sum());
+                d.tmpfs_mounts = fp.mounts;
+                d.tmpfs_blind = fp.blind;
+                for (dev, kb) in &fp.measured {
+                    tmpfs_bytes.entry(dev.clone()).or_insert(*kb);
+                    *tmpfs_seen.entry(dev.clone()).or_default() += 1;
+                }
+                measured.push(fp.measured);
+            }
+            Err(e) => {
+                tmpfs_blind_domains += 1;
+                d.tmpfs_err = Some(e);
+                measured.push(Vec::new());
+            }
+        }
+    }
+    // Глобальная сумма — по уникальным суперблокам: tmpfs общего предка, торчащая в
+    // трёх песочницах, это одна память, а не три.
+    let tmpfs_distinct_kb = tmpfs_bytes
+        .values()
+        .fold(0u64, |acc, kb| acc.saturating_add(*kb));
+    for (d, devs) in domains.iter_mut().zip(measured) {
+        d.tmpfs_shared_kb = devs
+            .iter()
+            .filter(|(dev, _)| tmpfs_seen.get(dev).copied().unwrap_or(0) > 1)
+            .map(|(_, kb)| *kb)
+            .sum();
+    }
+
+    domains.sort_by(rank);
 
     let mut distinct_vec: Vec<(&'static str, usize)> = distinct
         .into_iter()
@@ -395,12 +494,59 @@ pub fn collect(
         },
         distinct: distinct_vec,
         invisible_in_cgroups: tree.iter().map(|c| c.hidden_procs).sum(),
+        tmpfs_distinct_kb,
+        tmpfs_blind_domains,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tmpfs обязана двигать домен: домен с 900 КиБ своих процессов и 4 ГиБ tmpfs
+    /// идёт выше домена с 3 ГиБ процессов. По одному PSS порядок был бы обратным —
+    /// ровно та ложь, из-за которой песочница с дампом в `/dev/shm` пряталась вниз
+    /// списка, хотя память её занята прямо сейчас.
+    #[test]
+    fn test_rank_lifts_a_domain_holding_tmpfs_above_a_pss_heavier_one() {
+        use std::cmp::Ordering;
+        let mut shmem = NsDomain {
+            leader: 10,
+            pss_kb: 900,
+            tmpfs_kb: Some(4 * 1024 * 1024),
+            tmpfs_mounts: 1,
+            ..Default::default()
+        };
+        let heavy = NsDomain {
+            leader: 20,
+            pss_kb: 3 * 1024 * 1024,
+            tmpfs_kb: Some(0),
+            ..Default::default()
+        };
+        assert!(heavy.pss_kb > shmem.pss_kb, "по PSS тяжелее чужой");
+        assert_eq!(
+            rank(&shmem, &heavy),
+            Ordering::Less,
+            "по удерживаемому первым обязан идти тот, кто держит tmpfs"
+        );
+        // Непрочитанная tmpfs не превращается в ноль и не тянет домен вниз молча:
+        // ряд сравнивается по известной части и обязан объявить себя границей.
+        shmem.tmpfs_kb = None;
+        shmem.tmpfs_err = Some("нет доступа (EPERM)".into());
+        assert_eq!(shmem.held_kb(), 900, "нет измерения — нет слагаемого");
+        assert!(shmem.held_is_floor(), "и обязательно слово «минимум»");
+        // Порядок детерминирован: при равных цифрах ничью решает pid лидера.
+        let a = NsDomain {
+            leader: 7,
+            ..Default::default()
+        };
+        let b = NsDomain {
+            leader: 3,
+            ..Default::default()
+        };
+        assert_eq!(rank(&a, &b), Ordering::Greater);
+        assert_eq!(rank(&b, &a), Ordering::Less);
+    }
 
     #[test]
     fn test_parse_ns_target_reads_the_inode() {
@@ -508,9 +654,39 @@ mod tests {
             report
                 .domains
                 .windows(2)
-                .all(|w| w[0].pss_kb >= w[1].pss_kb),
-            "по убыванию памяти"
+                .all(|w| w[0].held_kb() >= w[1].held_kb()),
+            "по убыванию удерживаемого (PSS + tmpfs), а не одного PSS"
         );
+        // Метрика обязана сходиться с колонками и не иметь молчаливых нулей: домен
+        // без измерения tmpfs не имеет права выглядеть доменом без tmpfs.
+        let denied = report
+            .domains
+            .iter()
+            .filter(|d| d.tmpfs_err.is_some())
+            .count();
+        assert_eq!(
+            denied, report.tmpfs_blind_domains,
+            "непрочитанная tmpfs обязана быть посчитана рядом с итогом"
+        );
+        for d in &report.domains {
+            assert_eq!(
+                d.held_kb(),
+                d.pss_kb.saturating_add(d.tmpfs_kb.unwrap_or(0)),
+                "держит обязано складываться из видимых колонок"
+            );
+            assert_eq!(
+                d.held_is_floor(),
+                d.tmpfs_err.is_some() || d.tmpfs_blind > 0 || d.unmeasured > 0,
+                "нижняя граница обязана быть объявлена"
+            );
+            assert!(
+                d.tmpfs_shared_kb <= d.tmpfs_kb.unwrap_or(0),
+                "общая часть не может быть больше самой tmpfs"
+            );
+            if d.tmpfs_err.is_some() {
+                assert!(d.tmpfs_kb.is_none(), "причина и число одновременно");
+            }
+        }
         assert!(report
             .domains
             .iter()

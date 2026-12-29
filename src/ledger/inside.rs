@@ -330,6 +330,39 @@ pub fn distinct_volatile(mounts: &[InnerMount]) -> Vec<(InnerMount, Vec<String>)
     out
 }
 
+/// Что домен держит в tmpfs — по уникальным суперблокам, а не по точкам монтирования.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VolatileFootprint {
+    /// (`major:minor`, занято КиБ) — только то, что удалось измерить.
+    pub measured: Vec<(String, u64)>,
+    /// Суперблоков, размер которых не отдали: цифра домена становится оценкой снизу.
+    pub blind: usize,
+    /// Уникальных volatile-суперблоков, видимых из домена, вместе со слепыми.
+    pub mounts: usize,
+}
+
+/// RAM уникальных tmpfs домена: только `mountinfo` + `statvfs`, без обхода каталогов.
+/// Плоскость namespaces переснимается каждые несколько секунд, и читать ради порядка
+/// строк содержимое каждого tmpfs — платить readdir'ом за то, что нужно только в
+/// окне домена (`inspect`, открывается по `e`).
+///
+/// `Err` — `mountinfo` не отдан (чужой домен без прав ptrace). У такого домена нет
+/// «нуля tmpfs»: у него нет измерения, и смешивать их нельзя.
+pub fn volatile_footprint(leader: u32) -> Result<VolatileFootprint, String> {
+    let mounts = mounts_of(leader)?;
+    let mut out = VolatileFootprint::default();
+    for (m, _also) in distinct_volatile(&mounts) {
+        out.mounts += 1;
+        // Ключ — `major:minor`: tmpfs в двух точках (bind, повторный mount) — одна
+        // память, и посчитать её надо один раз (`distinct_volatile`).
+        match statvfs_kb(&format!("/proc/{leader}/root{}", m.mountpoint)) {
+            Some((used, _total)) => out.measured.push((m.dev, used)),
+            None => out.blind += 1,
+        }
+    }
+    Ok(out)
+}
+
 /// Полная картина домена: участники, маунты, tmpfs с измерением и содержимым.
 pub fn inspect(
     leader: u32,
@@ -388,6 +421,24 @@ pub fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Живой вызов (свой `mountinfo` всегда отдаётся): каждый суперблок либо измерен,
+    /// либо назван слепым, и `major:minor` не повторяется — иначе bind-маунт плодит
+    /// из одной RAM две, а на этой сумме строится порядок доменов.
+    #[test]
+    fn test_volatile_footprint_counts_each_superblock_once() {
+        let fp = volatile_footprint(std::process::id()).expect("свой mountinfo читается");
+        assert_eq!(
+            fp.measured.len() + fp.blind,
+            fp.mounts,
+            "нет ни измеренного, ни имени: {fp:?}"
+        );
+        let mut devs: Vec<&str> = fp.measured.iter().map(|(d, _)| d.as_str()).collect();
+        devs.sort_unstable();
+        let n = devs.len();
+        devs.dedup();
+        assert_eq!(devs.len(), n, "tmpfs посчитана дважды через bind-маунт");
+    }
 
     /// Строка `mountinfo` по образцу ядра: обязательные поля + опциональные до `-`.
     fn line(id: &str, mp: &str, fstype: &str, src: &str, extra: &str) -> String {

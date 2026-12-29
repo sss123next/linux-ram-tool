@@ -37,6 +37,10 @@ msgid "  ↳ частично это отсутствующие поля: {}"
 msgstr ""
 
 #: src/view.rs
+msgid "! tmpfs доменов не прочитана · {} доменов"
+msgstr ""
+
+#: src/view.rs
 msgid "! СЛЕПАЯ ЗОНА · {} · {}{}"
 msgstr ""
 
@@ -69,7 +73,7 @@ msgid "PSS неизвестен"
 msgstr ""
 
 #: src/view.rs
-msgid "PSS-разрез по доменам (не слагаемое баланса) · {} доменов"
+msgid "PSS-разрез по доменам (не слагаемое баланса); «держит» = PSS + tmpfs домена, tmpfs по доменам не складываются; ⧉ — видна не из одного домена · {} доменов"
 msgstr ""
 
 #: src/view.rs
@@ -94,6 +98,14 @@ msgstr ""
 
 #: src/view.rs
 msgid "tmpfs {} — занято {} из {}"
+msgstr ""
+
+#: src/view.rs
+msgid "tmpfs внутри: {} уникальных суперблоков, занято {}{}"
+msgstr ""
+
+#: src/view.rs
+msgid "tmpfs не прочитана ({})"
 msgstr ""
 
 #: src/view.rs
@@ -157,6 +169,10 @@ msgid "держит"
 msgstr ""
 
 #: src/view.rs
+msgid "держит {} — PSS участников плюс RAM его tmpfs; shmem посчитан дважды, поэтому и это не слагаемое баланса"
+msgstr ""
+
+#: src/view.rs
 msgid "доля used"
 msgstr ""
 
@@ -209,6 +225,10 @@ msgid "компонент"
 msgstr ""
 
 #: src/view.rs
+msgid "минимум"
+msgstr ""
+
+#: src/view.rs
 msgid "монтирования: {} · tmpfs/ramfs {} — только они держат RAM"
 msgstr ""
 
@@ -230,6 +250,10 @@ msgstr ""
 
 #: src/view.rs
 msgid "не показаны отдельно: память учтена один раз"
+msgstr ""
+
+#: src/view.rs
+msgid "не складывается"
 msgstr ""
 
 #: src/view.rs

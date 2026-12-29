@@ -600,8 +600,31 @@ pub fn cgroup_grid(s: &Snapshot, tree: &Tree) -> Grid {
 /// Домены изоляции (nsfs) — **видимость**, а не память. PSS здесь разрез по мирам,
 /// второе слагаемое баланса из него не получается.
 pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
-    let mut g = Grid::new(&[t!("домен namespace"), "PSS", "proc", "uid", "cgroup"]);
-    let empty = || vec![String::new(); 4];
+    let mut g = Grid::new(&[
+        t!("домен namespace"),
+        t!("держит"),
+        "PSS",
+        "tmpfs",
+        "proc",
+        "uid",
+        "cgroup",
+    ]);
+    let empty = || vec![String::new(); 6];
+    // «минимум» обязан стоять и на tmpfs, и на «держит»: нижняя граница без слова
+    // «минимум» выглядит точной цифрой. «⧉» — та же tmpfs торчит и из другого домена:
+    // без него пять строк клянутся одними и теми же гигабайтами.
+    let tmpfs_cell = |d: &namespaces::NsDomain| match &d.tmpfs_err {
+        Some(e) => t!("tmpfs не прочитана ({})", e),
+        None => {
+            let kb = d.tmpfs_kb.unwrap_or(0);
+            let shared = if d.tmpfs_shared_kb > 0 { " ⧉" } else { "" };
+            if d.tmpfs_blind > 0 {
+                format!("{}{} {}", hum_u(kb), shared, t!("минимум"))
+            } else {
+                format!("{}{}", hum_u(kb), shared)
+            }
+        }
+    };
     for d in s.namespaces.domains.iter().take(limit) {
         let who = if d.ours {
             "◆ наш"
@@ -628,7 +651,13 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
                 },
                 d.leader
             ),
+            if d.held_is_floor() {
+                format!("{} {}", hum_u(d.held_kb()), t!("минимум"))
+            } else {
+                hum_u(d.held_kb())
+            },
             hum_u(d.pss_kb),
+            tmpfs_cell(d),
             if d.unmeasured > 0 {
                 format!("{}+{} не измерено", d.processes, d.unmeasured)
             } else {
@@ -660,9 +689,21 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
                     .domains
                     .iter()
                     .skip(limit)
+                    .map(|d| d.held_kb())
+                    .sum(),
+            ),
+            hum_u(
+                s.namespaces
+                    .domains
+                    .iter()
+                    .skip(limit)
                     .map(|d| d.pss_kb)
                     .sum(),
             ),
+            // tmpfs скрытого хвоста не суммируется: одна и та же tmpfs может быть
+            // видна и из показанных доменов, и спрятать её «суммой» — значит сложить
+            // одну память дважды.
+            t!("не складывается").into(),
         ];
         row.extend(empty());
         g.push(row, Tone::Muted);
@@ -714,10 +755,12 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
     }
     let mut total = vec![
         t!(
-            "PSS-разрез по доменам (не слагаемое баланса) · {} доменов",
+            "PSS-разрез по доменам (не слагаемое баланса); «держит» = PSS + tmpfs домена, tmpfs по доменам не складываются; ⧉ — видна не из одного домена · {} доменов",
             s.namespaces.domains.len()
         ),
+        hum_u(s.namespaces.domains.iter().map(|d| d.held_kb()).sum()),
         hum_u(s.namespaces.pss_grouped_kb),
+        hum_u(s.namespaces.tmpfs_distinct_kb),
     ];
     total.extend(empty());
     g.push(total, Tone::Header);
@@ -729,6 +772,19 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
         ];
         row.extend(empty());
         g.push(row, Tone::Unaccounted);
+    }
+    if s.namespaces.tmpfs_blind_domains > 0 {
+        // Причина важнее числа: за этой строкой — домены, сколько tmpfs держат которые,
+        // неизвестно. Их «держит» поэтому нижняя граница, а не цифра.
+        let mut row = vec![
+            t!(
+                "! tmpfs доменов не прочитана · {} доменов",
+                s.namespaces.tmpfs_blind_domains
+            ),
+            "?".into(),
+        ];
+        row.extend(empty());
+        g.push(row, Tone::Blind);
     }
     g
 }
@@ -1232,6 +1288,38 @@ pub fn ns_detail(
                 hum_u(d.pss_kb)
             ),
             Tone::Muted,
+        ),
+        Toned::new(
+            t!(
+                "держит {} — PSS участников плюс RAM его tmpfs; shmem посчитан дважды, поэтому и это не слагаемое баланса",
+                if d.held_is_floor() {
+                    format!("{} {}", hum_u(d.held_kb()), t!("минимум"))
+                } else {
+                    hum_u(d.held_kb())
+                }
+            ),
+            Tone::Text,
+        ),
+        Toned::new(
+            match &d.tmpfs_err {
+                Some(e) => t!("tmpfs не прочитана ({})", e),
+                None => t!(
+                    "tmpfs внутри: {} уникальных суперблоков, занято {}{}",
+                    d.tmpfs_mounts,
+                    hum_u(d.tmpfs_kb.unwrap_or(0)),
+                    if d.tmpfs_blind > 0 {
+                        // Часть суперблоков не отдала `statvfs`: цифра — нижняя граница.
+                        format!(", {} не измерено", d.tmpfs_blind)
+                    } else {
+                        String::new()
+                    }
+                ),
+            },
+            if d.tmpfs_err.is_some() {
+                Tone::Blind
+            } else {
+                Tone::Text
+            },
         ),
         Toned::new(
             t!(
@@ -2366,6 +2454,13 @@ pub(crate) mod fixture {
             ours: true,
             differs: vec![],
             cgroup: Some(container.clone()),
+            // Наш домен держит tmpfs: по одному только PSS он стоит ниже чужого, а по
+            // тому, что реально занято, — выше. Порядок обязан это отразить.
+            tmpfs_kb: Some(500 * 1024),
+            tmpfs_mounts: 2,
+            tmpfs_blind: 0,
+            tmpfs_shared_kb: 500 * 1024,
+            tmpfs_err: None,
         };
         let foreign_domain = namespaces::NsDomain {
             ids: vec![21, 22, 23],
@@ -2380,6 +2475,13 @@ pub(crate) mod fixture {
             ours: false,
             differs: vec!["mnt", "pid", "user"],
             cgroup: Some(container.clone()),
+            // Чужой домен не отдал `mountinfo`: у него нет «нуля tmpfs», у него нет
+            // измерения, и ряд обязан это произнести словами.
+            tmpfs_kb: None,
+            tmpfs_mounts: 0,
+            tmpfs_blind: 0,
+            tmpfs_shared_kb: 0,
+            tmpfs_err: Some("нет доступа (EPERM)".into()),
         };
         let ns = namespaces::Report {
             ours: vec![("mnt", 11), ("pid", 12), ("user", 13)],
@@ -2397,6 +2499,8 @@ pub(crate) mod fixture {
             pss_grouped_kb: our_pss + foreign_pss,
             distinct: vec![("mnt", 2), ("pid", 2), ("user", 2)],
             invisible_in_cgroups: hidden,
+            tmpfs_distinct_kb: 500 * 1024,
+            tmpfs_blind_domains: 1,
         };
         Snapshot {
             balance: measure(&mi),
@@ -2773,6 +2877,109 @@ mod tests {
             "память уже отдана ядром — «не измерено» было бы страшенее правды: {row:?}"
         );
         assert_eq!(row.tone, Tone::Muted, "{row:?}");
+    }
+
+    /// Порядок задаёт `collect()`, а не вид: фикстура обязана выглядеть как её вывод
+    /// (по убыванию удерживаемого). И клетка «держит» обязана складываться из видимых
+    /// колонок — цифру на экране должно быть чем проверить, не выходя из сетки.
+    #[test]
+    fn test_ns_fixture_is_ranked_and_held_cell_sums_visible_columns() {
+        let s = fx();
+        assert!(
+            s.namespaces
+                .domains
+                .windows(2)
+                .all(|w| w[0].held_kb() >= w[1].held_kb()),
+            "домены обязаны быть отсортированы по удерживаемому: {:?}",
+            s.namespaces
+                .domains
+                .iter()
+                .map(|d| (d.leader, d.pss_kb, d.tmpfs_kb))
+                .collect::<Vec<_>>()
+        );
+        let g = ns_grid(&s, 20);
+        for d in &s.namespaces.domains {
+            let sum = d.pss_kb.saturating_add(d.tmpfs_kb.unwrap_or(0));
+            let plain = hum_u(sum);
+            let floor = format!("{} {}", hum_u(sum), t!("минимум"));
+            let tag = format!("inode {}", d.leader);
+            let row = g
+                .rows
+                .iter()
+                .find(|r| r.get(0).contains(tag.as_str()))
+                .unwrap_or_else(|| panic!("нет ряда домена {}: {:?}", d.leader, g.rows));
+            assert!(
+                row.get(1) == plain.as_str() || row.get(1) == floor.as_str(),
+                "держит обязано быть суммой PSS и tmpfs: {row:?}"
+            );
+            if d.held_is_floor() {
+                assert!(
+                    row.get(1).ends_with("минимум"),
+                    "нижняя граница обязана быть названа словом: {row:?}"
+                );
+            }
+        }
+    }
+
+    /// tmpfs — колонка, а не молчание: измеренная показана байтами, непрочитанная —
+    /// причиной. «0 KiB» вместо «mountinfo не отдан» значил бы «домен бесплатный».
+    #[test]
+    fn test_ns_grid_shows_tmpfs_and_names_the_one_it_could_not_read() {
+        let g = ns_grid(&fx(), 20);
+        let row = |needle: &str| {
+            g.rows
+                .iter()
+                .find(|r| r.get(0).starts_with(needle))
+                .unwrap_or_else(|| panic!("нет ряда {needle}: {:?}", g.rows))
+                .clone()
+        };
+        let ours = row("◆ наш");
+        let foreign = row("≠ ");
+        assert_eq!(ours.get(3), "500.0 MiB ⧉", "tmpfs нашего домена: {ours:?}");
+        assert_ne!(
+            ours.get(1),
+            ours.get(2),
+            "держит обязано отличаться от PSS: {ours:?}"
+        );
+        // Участники нашего домена не всё отдали по `smaps_rollup` → нижняя граница.
+        assert!(ours.get(1).contains("минимум"), "{ours:?}");
+        assert!(
+            foreign.get(3).contains("tmpfs не прочитана") && foreign.get(3).contains("EPERM"),
+            "неизмеренная tmpfs обязана быть названа причиной: {foreign:?}"
+        );
+        assert!(
+            !foreign.get(3).contains("0 KiB"),
+            "ноль вместо причины — ложь: {foreign:?}"
+        );
+        let blind = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).contains("tmpfs доменов не прочитана"))
+            .expect("ряд неизмеренных tmpfs");
+        assert_eq!(blind.tone, Tone::Blind, "{blind:?}");
+        // `statvfs` отказал на части суперблоков — та же нижняя граница обязана
+        // появиться и в самой колонке tmpfs.
+        let mut s = fx();
+        s.namespaces.domains[0].tmpfs_blind = 1;
+        let g = ns_grid(&s, 20);
+        let ours = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).starts_with("◆ наш"))
+            .expect("ряд нашего домена");
+        assert!(ours.get(3).ends_with("минимум"), "{ours:?}");
+        assert!(ours.get(3).contains('⧉'), "общая часть: {ours:?}");
+        // Своя tmpfs не имеет права прятаться под значком общего: один и тот же
+        // суперблок из двух доменов — одна память, а свои байты чужими не бывают.
+        let mut s = fx();
+        s.namespaces.domains[0].tmpfs_shared_kb = 0;
+        let g = ns_grid(&s, 20);
+        let ours = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).starts_with("◆ наш"))
+            .expect("ряд нашего домена");
+        assert_eq!(ours.get(3), "500.0 MiB", "не общая tmpfs: {ours:?}");
     }
 
     /// Главная задача: невидимый нашему namespace cgroup обязан быть назван,

@@ -39,6 +39,9 @@ msgstr "  ↳ {} processes are invisible in our /proc: the kernel prints zero in
 msgid "  ↳ частично это отсутствующие поля: {}"
 msgstr "  ↳ partly these are the missing fields: {}"
 
+msgid "! tmpfs доменов не прочитана · {} доменов"
+msgstr "! domain tmpfs not readable · {} domains"
+
 msgid "! СЛЕПАЯ ЗОНА · {} · {}{}"
 msgstr "! BLIND SPOT · {} · {}{}"
 
@@ -63,8 +66,8 @@ msgstr "PSS {} — a split by visibility; the balance's second term is not built
 msgid "PSS неизвестен"
 msgstr "PSS unknown"
 
-msgid "PSS-разрез по доменам (не слагаемое баланса) · {} доменов"
-msgstr "PSS split by domain (not a balance term) · {} domains"
+msgid "PSS-разрез по доменам (не слагаемое баланса); «держит» = PSS + tmpfs домена, tmpfs по доменам не складываются; ⧉ — видна не из одного домена · {} доменов"
+msgstr "PSS split by domain (not a balance term); 'held' = PSS + domain tmpfs, tmpfs does not sum across domains; ⧉ — visible from more than one domain · {} domains"
 
 msgid "RAM тут держать нечему"
 msgstr "Nothing here holds RAM"
@@ -83,6 +86,12 @@ msgstr "read-only: kill/limits unavailable"
 
 msgid "tmpfs {} — занято {} из {}"
 msgstr "tmpfs {} — {} used out of {}"
+
+msgid "tmpfs внутри: {} уникальных суперблоков, занято {}{}"
+msgstr "tmpfs inside: {} unique superblocks, {} in use{}"
+
+msgid "tmpfs не прочитана ({})"
+msgstr "tmpfs not readable ({})"
 
 msgid "used {} = посчитано {} + НЕ УЧТЕНО {}"
 msgstr "used {} = accounted {} + UNACCOUNTED {}"
@@ -126,6 +135,9 @@ msgstr "yes"
 msgid "дерево: «·» — уровень, ▸ — свёрнуто; anon/файлы/shmem иерархически, «своё» — только узел"
 msgstr "tree: “·” is a level, ▸ is collapsed; anon/file/shmem are hierarchical, “own” is this node only"
 
+msgid "держит {} — PSS участников плюс RAM его tmpfs; shmem посчитан дважды, поэтому и это не слагаемое баланса"
+msgstr "holds {} — participants' PSS plus the RAM of its tmpfs; shmem is counted twice, so this is not a balance term either"
+
 msgid "держит"
 msgstr "held"
 
@@ -168,6 +180,9 @@ msgstr "comment"
 msgid "компонент"
 msgstr "component"
 
+msgid "минимум"
+msgstr "min"
+
 msgid "монтирования: {} · tmpfs/ramfs {} — только они держат RAM"
 msgstr "mounts: {} · tmpfs/ramfs {} — only these hold RAM"
 
@@ -185,6 +200,9 @@ msgstr "not measured"
 
 msgid "не показаны отдельно: память учтена один раз"
 msgstr "not shown separately: the memory is counted once"
+
+msgid "не складывается"
+msgstr "does not sum"
 
 msgid "нет"
 msgstr "no"
