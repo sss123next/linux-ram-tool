@@ -10,6 +10,7 @@ use crate::{t, tn, tn3};
 
 const RU_PO: &str = include_str!("../po/ru.po");
 const EN_PO: &str = include_str!("../po/en.po");
+const ZH_PO: &str = include_str!("../po/zh.po");
 const POT: &str = include_str!("../po/linux-ram-tool.pot");
 
 /// Форма перевода; `None`, если записи нет, формы нет или она пуста (пустая
@@ -235,12 +236,19 @@ fn формула_плюрала_взята_из_заголовка_самого
     assert_eq!(en.index(11), 1);
 
     // Язык с одной формой: код обязан выдать нулевую форму при любом `n`, иначе
-    // `tn3!` выйдет за пределы каталога. Каталог не shipped — он здесь ровно как
-    // проверка формулы, а не как обещанный перевод.
+    // `tn3!` выйдет за пределы каталога. Инлайн-фикстура проверяет сам код, а
+    // `zh.po` — что обещанная формула действительно лежит в собранном каталоге,
+    // а не только в нашем представлении о нём.
     static ONE: &str = "msgid \"\"\nmsgstr \"\"\n\"Plural-Forms: nplurals=1; plural=0;\\n\"\n";
     let one = Catalog::parse(ONE);
+    let zh = Catalog::parse(ZH_PO);
     for n in [0i64, 1, 2, 5, 11, 101] {
         assert_eq!(one.index(n), 0, "при nplurals=1 форма одна, n={n}");
+        assert_eq!(
+            zh.index(n),
+            0,
+            "китайский каталог обещает одну форму, n={n}"
+        );
     }
 }
 
@@ -356,8 +364,14 @@ fn каталог_на_диске_переведён_целиком_или_не_
         i18n::coverage("en").1 > 0,
         "шаблон обязан содержать хотя бы одну фразу, иначе покрытие ничего не значит"
     );
-    for (code, text) in [("ru", RU_PO), ("en", EN_PO)] {
-        for (key, forms) in Catalog::parse(text).iter() {
+    // Список языков здесь тоже берётся из `available()`, а не из текста теста:
+    // дырка в середине плюральной записи опасна в любом каталоге, включая тот,
+    // которого сегодня нет в списке.
+    for language in i18n::available() {
+        let code = language.code;
+        let on_disk = std::fs::read_to_string(format!("po/{code}.po")).unwrap();
+        let catalog = Catalog::parse(Box::leak(on_disk.into_boxed_str()));
+        for (key, forms) in catalog.iter() {
             let filled = forms.iter().filter(|f| !f.is_empty()).count();
             let holes = forms
                 .iter()
@@ -572,8 +586,14 @@ fn каталоги_на_диске_совпадают_со_списком_яз�
 #[test]
 fn переводы_не_ссылаются_на_фразы_которых_нет_в_шаблоне() {
     let template = Catalog::parse(POT);
-    for (code, text) in [("ru", RU_PO), ("en", EN_PO)] {
-        for (key, _) in Catalog::parse(text).iter() {
+    // Каталог берётся по списку языков, а не перечислением в теле теста:
+    // перечисление молча слепнет на следующем добавленном языке, а осиротевшую
+    // запись искать ровно там, где её никто не смотрит.
+    for language in i18n::available() {
+        let code = language.code;
+        let on_disk = std::fs::read_to_string(format!("po/{code}.po")).unwrap();
+        let catalog = Catalog::parse(Box::leak(on_disk.into_boxed_str()));
+        for (key, _) in catalog.iter() {
             let msgid = key.rsplit('\u{1}').next().unwrap_or(key);
             assert!(
                 template.forms(key).is_some(),
@@ -617,7 +637,8 @@ fn перевод_не_теряет_и_не_придумывает_плейсх�
         found
     }
 
-    for code in ["ru", "en"] {
+    for language in i18n::available() {
+        let code = language.code;
         // Каталог читается с диска — так тест видит те же файлы, что `include_str!`
         // вшивает в бинарник. Срез нужен `'static`, как у `include_str!`, поэтому
         // текст остаётся в памяти до конца прогона.
