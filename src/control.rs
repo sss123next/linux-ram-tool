@@ -374,6 +374,12 @@ pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize, tree: &view::Tree) 
 /// может удалить файл, которого под курсором нет. Идентичность узла ряд тоже несёт:
 /// снятая позже `dev:ino` — отказ, а не удалённый вслепую чужой файл.
 pub fn du_step(at: du::Place, row: &view::DuRow, key: char) -> Result<Action, String> {
+    let r = du_step_inner(at, row, key);
+    eprintln!("[du_step] at={at:?} row={row:?} key={key:?} => {r:?}");
+    r
+}
+
+fn du_step_inner(at: du::Place, row: &view::DuRow, key: char) -> Result<Action, String> {
     match row {
         view::DuRow::File { inner, stable, .. }
         | view::DuRow::Leaf { inner, stable, .. } => match key {
