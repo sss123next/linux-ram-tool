@@ -891,6 +891,12 @@ impl App {
     /// убивал процесс целиком, и путь наружу из дерева tmpfs стоил мониторинга.
     fn back(&mut self) {
         if self.du_shown().is_some() {
+            // На верхнем уровне du (список ФС) «выйти из du» некуда — Esc обязан
+            // закрыть окно namespace целиком, а не печатать «выше некуда».
+            if self.du_shown().and_then(|b| b.current()).is_none() && self.win.is_some() {
+                self.close_domain();
+                return;
+            }
             self.du_leave();
         } else if self.win.is_some() {
             self.close_domain();
@@ -2312,6 +2318,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 .add_modifier(th.header_modifier),
         );
     }
+    let c_in_steps;
     if let Some(w) = &app.win {
         for (i, t) in view::InsideTab::ALL.iter().enumerate() {
             let style = if *t == w.tab {
@@ -2338,6 +2345,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             muted,
         );
         let steps = w.tab.steps_hint();
+        c_in_steps = steps.contains("c ");
         if !steps.is_empty() {
             push(&mut spans, &mut x, format!("· {steps} "), None, muted);
         }
@@ -2360,6 +2368,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             push(&mut spans, &mut x, " ".to_owned(), None, muted);
         }
         let steps = app.plane.steps_hint();
+        c_in_steps = steps.contains("c ");
         if !steps.is_empty() {
             push(&mut spans, &mut x, format!("· {steps} · "), None, muted);
         }
@@ -2375,7 +2384,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     // проигнорированный здесь кусок крадёт у статуса колонки, которых тот и не
     // видел, и отказ уезжает в окно там, где футер ещё что-то вмещал (или
     // наоборот — молча теряет хвост там, где счётчик обещал место).
-    push(&mut spans, &mut x, "· c ".to_owned(), None, muted);
+    if !c_in_steps {
+        push(&mut spans, &mut x, "· c ".to_owned(), None, muted);
+    }
     push(
         &mut spans,
         &mut x,
