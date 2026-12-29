@@ -3,9 +3,12 @@
 //! Домен изоляции (плоскость namespaces) говорит, ЧТО процесс видит другой мир, но не
 //! показывает, что в том мире лежит. Три канала дают содержимое, не входя внутрь:
 //!
-//! * `NStgid` в `/proc/PID/status` — номер задачи в каждом pid namespace по дороге к
-//!   начальному. Первое значение — как процесс называет сам себя; наш номер — имя
-//!   каталога `/proc/<PID>`, он и есть номер на нашем уровне.
+//! * `NStgid` в `/proc/PID/status` — номер задачи в каждом pid namespace по дороге от
+//!   начального к внутреннему. Первое значение — номер на нашем уровне (им и бьём),
+//!   последнее — как процесс называет сам себя; наш номер к тому же имя каталога
+//!   `/proc/<PID>`. Перепутать концы цепочки — значит объявить чужой pid namespace
+//!   своим («тот же номер, своего namespace нет») ровно на тех процессах, ради которых
+//!   всё и делалось.
 //! * `/proc/<LEADER>/mountinfo` — монтирования именно его mount namespace: нашего
 //!   `/proc/mounts` для этого недостаточно, там чужих tmpfs нет и быть не может.
 //! * `/proc/<LEADER>/root/<точка монтирования>` — корень его mount namespace: tmpfs
@@ -26,8 +29,10 @@ use serde::Serialize;
 pub struct InnerPid {
     /// Наш номер — им и управляем (сигнал, pidfd).
     pub outer: u32,
-    /// Номер, который процесс видит сам (`NStgid`, первое значение). `None` — поле не
-    /// прочитано: врать нечем, и «совпало» здесь показать нельзя.
+    /// Номер, который процесс видит сам — **последнее** значение цепочки `NStgid`
+    /// (proc(5: первое — наш, начальный namespace). Взять первое — значит показать
+    /// собственный номер как внутренний и объявить чужой pid namespace нашим.
+    /// `None` — поле не прочитано: врать нечем, и «совпало» здесь показать нельзя.
     pub inner: Option<u32>,
     /// Сколько pid namespace в цепочке (1 = своего pid namespace нет).
     pub levels: usize,
@@ -105,7 +110,10 @@ pub type Files = Vec<(String, Option<u64>)>;
 /// дорого, а «показаны крупнейшие N из M» честнее молчаливого обрезания.
 pub const MAX_FILES: usize = 12;
 
-/// Разбор поля `NStgid:` — номера от внутреннего namespace к начальному.
+/// Разбор поля `NStgid:` — цепочка номеров **от начального namespace к внутреннему**
+/// (proc(5): «the first field is the PID in the namespace initially seen», то есть
+/// нашим; последний — тот, что процесс видит сам). Перепутать порядок — значит
+/// выдать собственный номер за внутренний и объявить чужое pid namespace нашим.
 pub fn parse_nstgid(status: &str) -> Option<Vec<u32>> {
     let line = status.lines().find(|l| l.starts_with("NStgid:"))?;
     let nums: Vec<u32> = line
@@ -218,7 +226,7 @@ pub fn inner_pids(
                 let chain = parse_nstgid(&text);
                 out.push(InnerPid {
                     outer: pid,
-                    inner: chain.as_deref().and_then(|c| c.first()).copied(),
+                    inner: chain.as_deref().and_then(|c| c.last()).copied(),
                     levels: chain.map_or(0, |c| c.len()),
                     name: text
                         .lines()
@@ -425,9 +433,24 @@ mod tests {
     }
 
     #[test]
-    fn test_nstgid_reads_the_chain_innermost_first() {
-        let status = "Name:\tbash\nPid:\t4242\nNStgid:\t7\t4242\nNSpid:\t7\t4242\n";
-        assert_eq!(parse_nstgid(status).unwrap(), vec![7, 4242]);
+    fn test_nstgid_chain_runs_from_our_number_inward() {
+        // proc(5) и живой `/proc`: цепочка идёт от начального namespace к внутреннему.
+        // Для процесса `/proc/4242`, сидящего в чужом pid namespace и видящего себя
+        // как 7, поле выглядит так: `NStgid: 4242   7`. Первый номер — наш (им и
+        // управляем), последний — тот, что процесс видит сам.
+        let status = "Name:\tbash\nPid:\t4242\nNStgid:\t4242\t7\n";
+        let chain = parse_nstgid(status).unwrap();
+        assert_eq!(chain, vec![4242, 7], "порядок цепочки менять нельзя");
+        assert_eq!(
+            chain.first().copied(),
+            Some(4242),
+            "первый номер — наш, он же адрес сигнала"
+        );
+        assert_eq!(
+            chain.last().copied(),
+            Some(7),
+            "внутренний номер — последний: взять первый — значит показать наш номер как чужой"
+        );
         assert_eq!(
             parse_nstgid("Name:\tx\nPid:\t1\n"),
             None,

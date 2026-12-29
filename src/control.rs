@@ -334,6 +334,59 @@ pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize, tree: &view::Tree) 
     }
 }
 
+/// Ступень над рядом окна домена (`view::InsideRow`).
+///
+/// Ряд окна адресован тем же, что ряд плоскости: задачей — **нашим** номером (
+/// внутренний pid цели сигналу не годится), файлом tmpfs — путём внутри чужого
+/// namespace через `/proc/<through>/root`. Точка монтирования и служебный ряд цели не
+/// имеют: маунт не чистят, чистят его файлы.
+///
+/// `through` — участник домена, через чей `/proc/<pid>/root` идёт unlink; выбирается
+/// не нами (см. `Window::carrier`), потому что собственный pid защищён от удара, а
+/// взгляд на дерево у всех участников mount namespace один и тот же.
+pub fn inside_step(through: u32, row: &view::InsideRow, key: char) -> Result<Action, String> {
+    match row {
+        view::InsideRow::Pid(pid) => match key {
+            'c' => Ok(Action::Kill { pid: *pid }),
+            's' => Ok(if is_stopped(*pid) {
+                Action::Resume { pid: *pid }
+            } else {
+                Action::Stop { pid: *pid }
+            }),
+            'o' => Ok(Action::Chill { pid: *pid }),
+            'p' => Ok(Action::Pageout { pid: *pid }),
+            _ => Err(format!(
+                "процесс {pid}: у него ступени `s`, `o`, `p`, `c`, а не `{key}`"
+            )),
+        },
+        view::InsideRow::File {
+            mountpoint,
+            name,
+            path,
+            size_kb,
+        } => match key {
+            // Не-файл (каталог, сокет, dev-узел) удалять нечего: отказываем здесь, а
+            // не доверяем ядру объяснять это после unlink.
+            'c' if size_kb.is_some() => Ok(Action::RemoveTmpfsFile {
+                through_pid: through,
+                path: path.clone(),
+            }),
+            'c' => Err(format!(
+                "{mountpoint}/{name}: размер не прочитан — это каталог или особый файл, а не файл"
+            )),
+            _ => Err(format!(
+                "{mountpoint}/{name}: у файла одна ступень — `c` удалить, `{key}` здесь нет"
+            )),
+        },
+        view::InsideRow::Mount { mountpoint } => Err(format!(
+            "{mountpoint}: точка монтирования файлов не трогает; бить можно по файлу под ней"
+        )),
+        view::InsideRow::Note => {
+            Err("служебная строка: она объясняет список, действий над ней нет".into())
+        }
+    }
+}
+
 /// pid строки списка процессов (строки-служебники его не имеют).
 fn pid_at(snap: &Snapshot, sel: usize) -> Option<u32> {
     view::ranked_processes(snap)
@@ -515,6 +568,25 @@ pub fn tmpfs_roots(snap: &Snapshot) -> Vec<String> {
         .collect()
 }
 
+/// Полигон unlink для действия **через** чужой mount namespace: volatile-точки самого
+/// лидера (пусто, если его mountinfo не прочитан).
+///
+/// Наш список описывает наш mount namespace: tmpfs, примонтированный внутри чужого
+/// к `/tmp/сборка`, в нём отсутствует, и проверка только по нему отказала бы
+/// законному unlink'у с «вне tmpfs». mountinfo лидера — тот же взгляд на мир, из
+/// которого взят путь, поэтому он и задаёт границы вместе с нашим списком.
+pub fn tmpfs_roots_through(through_pid: u32) -> Vec<String> {
+    crate::ledger::inside::mounts_of(through_pid)
+        .map(|mounts| {
+            mounts
+                .into_iter()
+                .filter(|m| m.volatile)
+                .map(|m| m.mountpoint)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Проверка цели unlink: путь обязан лежать внутри tmpfs.
 ///
 /// Для чужого mount namespace путь собирается как `/proc/<pid>/root` + путь внутри
@@ -692,7 +764,9 @@ impl Engine {
             Action::RemoveTmpfsFile { through_pid, path } => {
                 self.guard.check(*through_pid)?;
                 self.check_identity(*through_pid)?;
-                check_tmpfs_target(path, &self.roots).map(|_| ())
+                let mut roots = self.roots.clone();
+                roots.extend(tmpfs_roots_through(*through_pid));
+                check_tmpfs_target(path, &roots).map(|_| ())
             }
             Action::RemoveShm { .. } => Ok(()),
             // Входим в тот же процесс, что показали: проверка на переиспользование
@@ -1534,6 +1608,25 @@ mod tests {
             "чужой namespace — законная цель"
         );
         assert!(check_tmpfs_target("/proc/9/root/etc/passwd", &roots).is_err());
+    }
+
+    /// Границу unlink задаёт mountinfo того самого pid, через который мы идём: tmpfs
+    /// чужого namespace в нашем списке точек отсутствует, и проверка только по нему
+    /// отказала бы законному unlink'у.
+    #[test]
+    fn test_tmpfs_roots_come_from_the_targets_own_mountinfo() {
+        let me = std::process::id();
+        let roots = tmpfs_roots_through(me);
+        assert!(
+            roots.iter().any(|r| r == "/dev/shm"),
+            "volatile-точки своего mountinfo обязаны быть названы: {roots:?}"
+        );
+        // Мёртвый pid: mountinfo не прочитан — границей остаётся наш список, а не
+        // «всё разрешено».
+        assert!(
+            tmpfs_roots_through(4_000_000).is_empty(),
+            "не прочитанный mountinfo не имеет права расширять полигон"
+        );
     }
 
     /// Регрессия на дыру: цель cgroup строилась конкатенацией пути из аргументов,
