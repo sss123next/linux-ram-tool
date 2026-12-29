@@ -127,6 +127,12 @@ pub struct App {
     /// drill-down плоскости. `None` — окна нет.
     pub win: Option<Window>,
     pub theme: Theme,
+    /// Активный язык — зеркало [`crate::i18n`] в состоянии `App`. Язык живёт в
+    /// глобальном состоянии процесса, но подпись кадра обязана быть функцией
+    /// состояния: прочитанный из глобальной переменной, он дал бы двум равным
+    /// состояниям разные подписи (и наоборот — смену языка без смены подписи, то
+    /// есть экран, не перерисованный после `l`).
+    pub lang: &'static str,
     pub engine: Engine,
     pub journal: Journal,
 }
@@ -201,6 +207,7 @@ impl App {
             inside: None,
             win: None,
             theme,
+            lang: crate::i18n::code(),
             engine,
             journal: Journal::default(),
         }
@@ -211,6 +218,31 @@ impl App {
     pub fn say(&mut self, text: impl Into<String>, tone: Tone) {
         self.status = text.into();
         self.status_tone = tone;
+    }
+
+    /// `l` — язык интерфейса на лету, как `t` для темы: список замкнут
+    /// собранными каталогами, поэтому «сломанного языка» не бывает. Возвращает
+    /// код, его название и покрытие каталога — сообщить о переключении без
+    /// покрытия значит выдать «включили» за «переведено».
+    pub fn cycle_language(&mut self) -> (&'static str, &'static str, usize, usize) {
+        let all = crate::i18n::available();
+        let i = all.iter().position(|l| l.code == self.lang).unwrap_or(0);
+        let next = &all[(i + 1) % all.len()];
+        // Зеркало обязано показать то, что язык действительно стал этим кодом;
+        // отказ принять код (его быть не может для собранного языка, но путь
+        // один) оставил бы на экране язык, которого нет.
+        let applied = if crate::i18n::set(next.code) {
+            next.code
+        } else {
+            crate::i18n::code()
+        };
+        self.lang = applied;
+        let native = all
+            .iter()
+            .find(|l| l.code == applied)
+            .map_or(applied, |l| l.native);
+        let (done, total) = crate::i18n::coverage(applied);
+        (applied, native, done, total)
     }
 
     /// `t` — переключение темы на лету, как `/theme` в конфиге: имена замкнуты,
@@ -484,7 +516,7 @@ impl App {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}\u{1}{}\u{1}cgs={}+{}",
+            "{w}x{h}\u{1}{}\u{1}sel={}\u{1}top={}\u{1}{}\u{1}{}\u{1}{}\u{1}cgs={}+{}\u{1}lang={}",
             self.plane.title(),
             self.sel,
             self.viewport,
@@ -493,6 +525,7 @@ impl App {
             self.theme.name,
             self.cgroups.flat as u8,
             self.cgroups.folded.len(),
+            self.lang,
         );
         for line in view::summary_lines(&self.snap) {
             let _ = writeln!(s, "{line}\u{2}{:?}", line.tone);
@@ -865,6 +898,23 @@ impl App {
                 }
                 false
             }
+            // `l` — язык интерфейса. Покрытие печатается сразу же: на пустом
+            // каталоге экран не меняется, и без чисел переключение выглядело бы
+            // обещанием перевода.
+            KeyCode::Char('l') => {
+                let (code, native, done, total) = self.cycle_language();
+                self.say(
+                    crate::t!(
+                        "язык: {} ({}) · перевод {} из {}",
+                        code,
+                        native,
+                        done,
+                        total
+                    ),
+                    Tone::Muted,
+                );
+                false
+            }
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = c as usize - '1' as usize;
                 // В окне 1/2 — его вкладки (подпись внизу именно это и обещает);
@@ -1186,6 +1236,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         th.name.to_string(),
         Style::default().fg(th.title),
     ));
+    // Язык на панели всегда, а не только сразу после `l`: пока каталог пуст,
+    // экран на `en` выглядит русским, и без метки человек не отличил бы
+    // «включили английский» от «перевели на английский».
+    spans.push(Span::styled(format!(" · l {} ", app.lang), muted));
     spans.push(Span::styled(
         format!(" · {}/{} · ", app.sel + 1, data_rows),
         muted,
@@ -1558,6 +1612,40 @@ mod tests {
     }
 
     /// Дерево cgroup: `v` меняет режим, `o` сворачивает ветку, и ни то ни другое не
+    /// `l` идёт по замкнутому списку собранных языков, называет новый код в
+    /// статусе и двигает кадр. Язык — глобальное состояние процесса, поэтому тест
+    /// держит замок языка: чужой тред рендера не должен увидеть чужой язык.
+    #[test]
+    fn test_language_key_is_a_closed_cycle_and_moves_the_frame() {
+        let _lock = crate::i18n::lock_language();
+        assert!(crate::i18n::set(crate::i18n::SOURCE));
+        let mut a = app();
+        assert_eq!(
+            a.lang,
+            crate::i18n::SOURCE,
+            "App стартует на исходном языке"
+        );
+        let sig = a.frame_sig(80, 24);
+        let all = crate::i18n::available();
+        for (step, language) in all.iter().enumerate().skip(1) {
+            a.on_key(KeyCode::Char('l'), KeyModifiers::NONE);
+            assert_eq!(a.lang, language.code, "шаг {step}");
+            assert!(
+                a.status.contains(language.code),
+                "новый код обязан называться в статусе: {}",
+                a.status
+            );
+        }
+        // За последним языком хода нет: цикл возвращается в исходный.
+        a.on_key(KeyCode::Char('l'), KeyModifiers::NONE);
+        assert_eq!(a.lang, crate::i18n::SOURCE, "список замкнут");
+        // Язык входит в подпись кадра: остальное состояние не изменилось, и без
+        // метки переключение не заставило бы экран перерисоваться.
+        a.on_key(KeyCode::Char('l'), KeyModifiers::NONE);
+        assert_ne!(a.frame_sig(80, 24), sig, "смена языка обязана двигать кадр");
+        assert!(crate::i18n::set(crate::i18n::SOURCE));
+    }
+
     /// притворяется управлением памятью — действие не взводится.
     #[test]
     fn test_cgroup_view_mode_and_folding_are_display_only() {

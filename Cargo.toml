@@ -16,3 +16,7 @@ anyhow = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# Экстрактор фраз (`examples/pot-extract.rs`) обходит исходники по AST:
+# `xgettext` Rust не понимает, а поиск по кавычкам терял бы `t!` внутри
+# многострочных `format!`. Нужны `full` (полное дерево) и `visit` (обход).
+syn = { version = "2", features = ["full", "visit"] }

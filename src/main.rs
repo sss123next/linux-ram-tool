@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use clap::Parser;
 use linux_ram_tool::control::{Action, Engine, Journal};
+use linux_ram_tool::i18n;
 use linux_ram_tool::theme::{Theme, ThemeName};
 
 /// Формат `--act`: `вид:цель[:число]`.
@@ -28,6 +29,28 @@ struct Cli {
     /// Палитра TUI: edge | dark | light (переключается на `t`).
     #[arg(long, value_name = "ТЕМА", default_value = "edge", value_parser = parse_theme)]
     theme: ThemeName,
+    /// Язык интерфейса: код из собранного списка или `auto` — взять его из
+    /// окружения (переключается на `l`). Исходный язык — `ru`, и непереведённые
+    /// фразы печатаются именно на нём.
+    #[arg(long, value_name = "КОД", default_value = "auto", value_parser = parse_lang)]
+    lang: String,
+}
+
+/// Неизвестный код языка — ошибка запуска, а не тихий `ru`: при исходном языке
+/// вывод совпадает с переводом байт в байт, и молчаливый фолбэк выглядел бы как
+/// «перевода нет, но всё в порядке». Сообщение перечисляет собранное.
+fn parse_lang(s: &str) -> Result<String, String> {
+    let value = s.trim();
+    if value.eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_owned());
+    }
+    let code = value.to_ascii_lowercase();
+    if i18n::available().iter().any(|l| l.code == code) {
+        return Ok(code);
+    }
+    let mut codes: Vec<&str> = i18n::available().iter().map(|l| l.code).collect();
+    codes.push("auto");
+    Err(format!("ждём одно из: {}", codes.join(", ")))
 }
 
 /// Неизвестное имя темы — ошибка запуска, а не «возьмём edge молча»: пользователь,
@@ -94,6 +117,10 @@ fn parse_action(s: &str) -> Result<Action> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Язык выбирается до первого вывода: `--json` печатает машиночитаемый снимок,
+    // которого локализация не касается, а всё человеческое — включая текст
+    // ошибки — обязано выйти на выбранном языке.
+    i18n::configure(&cli.lang);
     if cli.json {
         println!(
             "{}",
@@ -248,5 +275,30 @@ mod tests {
             err.contains("edge") && err.contains("dark") && err.contains("light"),
             "сообщение обязано перечислять существующие темы: {err}"
         );
+    }
+
+    /// `--lang` принимает только `auto` и коды, действительно собранные в
+    /// бинарник: список замкнут вместе с каталогами, поэтому проверка идёт по
+    /// `i18n::available()`, а не по тексту сообщения об ошибке.
+    #[test]
+    fn test_lang_flag_accepts_collected_codes_only() {
+        assert_eq!(parse_lang("auto").unwrap(), "auto");
+        assert_eq!(parse_lang(" AUTO ").unwrap(), "auto");
+        assert_eq!(parse_lang("RU").unwrap(), "ru", "регистр — дело флага");
+        for language in i18n::available() {
+            assert_eq!(parse_lang(language.code).unwrap(), language.code);
+        }
+        let err = parse_lang("klingon").unwrap_err();
+        assert!(
+            err.contains("auto"),
+            "автоопределение обязано быть в списке: {err}"
+        );
+        for language in i18n::available() {
+            assert!(
+                err.contains(language.code),
+                "сообщение обязано перечислять собранный язык {}: {err}",
+                language.code
+            );
+        }
     }
 }
