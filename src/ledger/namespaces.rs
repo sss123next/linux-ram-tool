@@ -53,7 +53,15 @@ pub fn parse_ns_target(text: &str) -> Option<(&str, u64)> {
 pub enum NsBlind {
     /// Процесса уже нет: между обходом `/proc` и чтением nsfs он умер.
     Gone,
-    /// Процесс жив, но nsfs его не отдал (чужой user namespace без прав ptrace).
+    /// Процесс ещё числится, но у него уже освобождены `mm` и `nsproxy` — в
+    /// `kernel/exit.c` `exit_mm()` (:974) отрабатывает раньше
+    /// `exit_nsproxy_namespaces()` (:986). nsfs тогда отдаёт `ENOENT` (остаются
+    /// только `pid` и `user`, их держит `task_struct`), `smaps_rollup` — `ESRCH`.
+    /// Байты такого процесса уже освобождены, так что это порядок уборки, а не дыра.
+    Exiting,
+    /// Живой процесс не отдал nsfs. `EACCES`/`EPERM` значит нет прав ptrace в его
+    /// user namespace (`fs/proc/namespaces.c:63`); тем же кодом ядро отвечает и
+    /// когда задача исчезает ровно внутри вызова (:53) — эти два неразличимы.
     Denied,
     /// Симлинк есть, но подпись не `name:[ino]` — источник врёт.
     Malformed,
@@ -63,10 +71,50 @@ impl NsBlind {
     pub fn label(self) -> &'static str {
         match self {
             NsBlind::Gone => "исчез",
+            NsBlind::Exiting => "умирает",
             NsBlind::Denied => "нет доступа",
             NsBlind::Malformed => "непонятная подпись",
         }
     }
+
+    /// Дыра ли это в видимости. У `Gone`/`Exiting` память уже освобождена: назвать её
+    /// «не измерено» — значит соврать в худшую сторону, а назвать «нет доступа» —
+    /// соврать в сторону поломки прав.
+    pub fn hides_live_memory(self) -> bool {
+        matches!(self, NsBlind::Denied | NsBlind::Malformed)
+    }
+}
+
+/// errno, которыми nsfs отвечает на отказ. Различать обязан источник, а не догадка по
+/// «существует ли каталог»: `fs/proc/namespaces.c` даёт `EACCES` на запрет прав и
+/// `ENOENT`, когда namespace у задачи уже отпущен.
+const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
+const ESRCH: i32 = 3;
+const EACCES: i32 = 13;
+
+/// Причина по кодам ошибок nsfs. Чистая функция: классификацию можно проверить без
+/// гонок с живыми процессами, а живьём остаётся сверить один раз.
+fn classify(fails: &[i32], malformed: bool, alive: bool) -> Option<NsBlind> {
+    if fails.is_empty() && !malformed {
+        return None;
+    }
+    if malformed {
+        return Some(NsBlind::Malformed);
+    }
+    if !alive {
+        return Some(NsBlind::Gone);
+    }
+    // Права важнее: среди отказов есть запрет — значит процесс живой и недоступный,
+    // и никакой «умирает» здесь оправданием не будет.
+    if fails.iter().any(|e| *e == EACCES || *e == EPERM) {
+        return Some(NsBlind::Denied);
+    }
+    if fails.iter().all(|e| *e == ENOENT || *e == ESRCH) {
+        return Some(NsBlind::Exiting);
+    }
+    // Неизвестный код честнее записать как отказ, чем выдумать причину.
+    Some(NsBlind::Denied)
 }
 
 /// Набор namespace одного процесса.
@@ -98,6 +146,7 @@ pub fn read_ns(pid: u32) -> ProcNs {
     let mut handles = Vec::new();
     let mut unreadable = None;
     let mut malformed = false;
+    let mut fails: Vec<i32> = Vec::new();
     for &kind in TYPES.iter() {
         match std::fs::read_link(base.join(kind)) {
             Ok(target) => {
@@ -112,23 +161,17 @@ pub fn read_ns(pid: u32) -> ProcNs {
                     }
                 }
             }
-            Err(e) => unreadable = Some(format!("{kind}: {e}")),
-        }
-    }
-    // Причина важнее самого факта: «умер между обходами» и «жив, но не отдан» — это
-    // про разное доверие к итогу. Каталог `/proc/PID` — единственный надёжный
-    // разделитель, потому что ядро отдаёт на запрет и ENOENT, и EPERM.
-    let blind = match (&unreadable, malformed) {
-        (None, _) => None,
-        (Some(_), true) => Some(NsBlind::Malformed),
-        (Some(_), false) => {
-            if std::path::Path::new("/proc").join(pid.to_string()).exists() {
-                Some(NsBlind::Denied)
-            } else {
-                Some(NsBlind::Gone)
+            Err(e) => {
+                fails.push(e.raw_os_error().unwrap_or(0));
+                unreadable = Some(format!("{kind}: {e}"));
             }
         }
-    };
+    }
+    // Причина берётся из errno, а не из догадки: живой каталог `/proc/PID` есть и у
+    // зомби, память которого уже освобождена, — по одному лишь его наличию все
+    // зомби выглядели бы «процессами с запрещённым доступом».
+    let alive = std::path::Path::new("/proc").join(pid.to_string()).exists();
+    let blind = classify(&fails, malformed, alive);
     ProcNs {
         pid,
         handles,
@@ -186,11 +229,15 @@ pub struct Report {
     /// Процессы, у которых namespace не прочитаны: они не входят ни в один домен.
     pub unreadable: usize,
     pub unreadable_pss_kb: u64,
-    /// Сколько из них ещё и не измерены (`smaps_rollup` не прочитан): их PSS в
-    /// `unreadable_pss_kb` лежит нулём, и рядом с итогом обязан быть этот счётчик.
+    /// Сколько из них ещё и не измерены **по вине доступа** (`smaps_rollup` не прочитан
+    /// у живого процесса): их PSS в `unreadable_pss_kb` лежит нулём, и рядом с итогом
+    /// обязан быть этот счётчик. Мёртвые в него не входят — см. `unreadable_released`.
     pub unreadable_unmeasured: usize,
-    /// Те же процессы по причинам: `исчез` — норма обхода, `нет доступа` — настоящая
-    /// дыра видимости. Сумма обязана равняться `unreadable`.
+    /// Сколько из нечитаемых уже мертвы или умирают: их память освобождена ядром
+    /// (`exit_mm()`), то есть это не «неизвестно», а «уже ничего».
+    pub unreadable_released: usize,
+    /// Те же процессы по причинам: `исчез`/`умирает` — норма обхода и уборки,
+    /// `нет доступа` — настоящая дыра видимости. Сумма обязана равняться `unreadable`.
     pub blind: Vec<(NsBlind, usize)>,
     /// Инвариант разделения: сумма по доменам + нечитаемые = сумма по всем процессам.
     pub pss_total_kb: u64,
@@ -235,6 +282,7 @@ pub fn collect(
     let mut unreadable = 0usize;
     let mut unreadable_pss_kb = 0u64;
     let mut unreadable_unmeasured = 0usize;
+    let mut unreadable_released = 0usize;
     let mut blind: BTreeMap<NsBlind, usize> = BTreeMap::new();
     let mut distinct: BTreeMap<&'static str, Vec<u64>> = BTreeMap::new();
     let mut read: Vec<(ProcNs, &ProcMem)> = Vec::with_capacity(procs.len());
@@ -247,11 +295,25 @@ pub fn collect(
             // нельзя объявляющими видящими один и тот же мир.
             unreadable += 1;
             unreadable_pss_kb = unreadable_pss_kb.saturating_add(p.pss_kb);
-            if p.unreadable_reason.is_some() {
-                unreadable_unmeasured += 1;
-            }
-            if let Some(kind) = ns.blind {
-                *blind.entry(kind).or_default() += 1;
+            match ns.blind {
+                // Причина от ядра: живые без прав идут в «не измерено», мёртвые — в
+                // «освобождено». Смешивать их нельзя: у одних мы не знаем байты, у
+                // других байтов больше нет.
+                Some(kind) if kind.hides_live_memory() => {
+                    *blind.entry(kind).or_default() += 1;
+                    if p.unreadable_reason.is_some() {
+                        unreadable_unmeasured += 1;
+                    }
+                }
+                Some(kind) => {
+                    *blind.entry(kind).or_default() += 1;
+                    unreadable_released += 1;
+                }
+                None => {
+                    if p.unreadable_reason.is_some() {
+                        unreadable_unmeasured += 1;
+                    }
+                }
             }
             continue;
         }
@@ -325,6 +387,7 @@ pub fn collect(
         unreadable,
         unreadable_pss_kb,
         unreadable_unmeasured,
+        unreadable_released,
         blind: {
             let mut v: Vec<(NsBlind, usize)> = blind.into_iter().collect();
             v.sort_by_key(|(k, _)| *k);
@@ -541,6 +604,11 @@ mod tests {
             "неизмеренных не может быть больше нечитаемых"
         );
         assert!(
+            report.unreadable_unmeasured + report.unreadable_released <= report.unreadable,
+            "каждый нечитаемый либо жив и неизмерен, либо уже мёртв — и то и другое \
+             сразу считаться не может"
+        );
+        assert!(
             report.blind.windows(2).all(|w| w[0].0 <= w[1].0),
             "причины отсортированы, чтобы вывод не дрожал"
         );
@@ -563,11 +631,89 @@ mod tests {
 
     #[test]
     fn test_blind_labels_are_distinct() {
-        let kinds = [NsBlind::Gone, NsBlind::Denied, NsBlind::Malformed];
+        let kinds = [
+            NsBlind::Gone,
+            NsBlind::Exiting,
+            NsBlind::Denied,
+            NsBlind::Malformed,
+        ];
         let labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
         let mut uniq = labels.clone();
         uniq.sort_unstable();
         uniq.dedup();
         assert_eq!(labels.len(), uniq.len(), "{labels:?}");
+        // Разделение по смыслу, а не по формулировке: живая дыра и убранный процесс.
+        assert!(NsBlind::Denied.hides_live_memory());
+        assert!(NsBlind::Malformed.hides_live_memory());
+        assert!(!NsBlind::Gone.hides_live_memory());
+        assert!(!NsBlind::Exiting.hides_live_memory());
+    }
+
+    /// Классификация по errno — сердце whole вопроса «отказ прав или уборка». Коды
+    /// взяты из `fs/proc/namespaces.c`: `EACCES` (:53, :62, :84, :94) на запрет,
+    /// `ENOENT` (:121, :137, :170) на уже отпущенный namespace.
+    #[test]
+    fn test_errno_decides_why_a_namespace_was_not_read() {
+        // Прочитано полностью — причины нет.
+        assert_eq!(classify(&[], false, true), None);
+        // Все типы отпущены, каталог жив — это зомби, а не отказ прав.
+        assert_eq!(
+            classify(&[ENOENT; 8], false, true),
+            Some(NsBlind::Exiting),
+            "зомби был помечен как «нет доступа» — тот самый дефект, из-за которого \
+             32 процесса выглядели чужим user namespace"
+        );
+        // Запрет прав перевешивает: живой процесс, который мы не видим.
+        assert_eq!(classify(&[EACCES; 10], false, true), Some(NsBlind::Denied));
+        assert_eq!(
+            classify(&[EPERM, ENOENT], false, true),
+            Some(NsBlind::Denied)
+        );
+        // Каталог исчез — гонка обхода, какой бы код ни пришёл.
+        assert_eq!(classify(&[EACCES], false, false), Some(NsBlind::Gone));
+        assert_eq!(classify(&[ENOENT], false, false), Some(NsBlind::Gone));
+        // Подпись не `name:[ino]` — источник врёт, и это важнее errno.
+        assert_eq!(classify(&[ENOENT], true, true), Some(NsBlind::Malformed));
+        // Неизвестный код не даёт права выдумывать причину — считаем отказом.
+        assert_eq!(classify(&[7], false, true), Some(NsBlind::Denied));
+    }
+
+    /// Живое подтверждение §2a документа `research/kernel/root-vs-sandbox.md`: зомби
+    /// (`exit_mm()` уже отработал) не имеет права называться «нет доступа».
+    #[test]
+    fn test_a_zombie_is_not_reported_as_a_permission_denial() {
+        // Оставляем сироту: не забираем статус → процесс зависнет в Z, пока жив тест.
+        let child = match std::process::Command::new("/bin/true").spawn() {
+            Ok(c) => c,
+            Err(_) => return, // нет /bin/true — проверяемый механизм недоступен
+        };
+        let pid = child.id();
+        std::mem::forget(child);
+        // Зомби появляется асинхронно; без него тест не о чём спрашивать.
+        let mut zombie = false;
+        for _ in 0..100 {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if stat.rsplit(')').next().is_some_and(|s| s.starts_with(" Z")) {
+                    zombie = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !zombie {
+            return;
+        }
+        let ns = read_ns(pid);
+        assert!(
+            !matches!(ns.blind, Some(NsBlind::Denied)),
+            "зомби pid {pid} назван отказом прав: {:?} ({:?})",
+            ns.blind,
+            ns.unreadable
+        );
+        assert!(
+            ns.handles.len() < TYPES.len(),
+            "у зомби должны остаться только pid и user, а прочитано {}",
+            ns.handles.len()
+        );
     }
 }

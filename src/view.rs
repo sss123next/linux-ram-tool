@@ -596,7 +596,12 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
             .map(|(k, n)| format!("{} {n}", k.label()))
             .collect();
         let un = s.namespaces.unreadable_unmeasured;
-        let pss = if un == s.namespaces.unreadable {
+        let released = s.namespaces.unreadable_released;
+        let pss = if un == 0 && released > 0 {
+            // Нечитаемые мертвы: их `mm` освобождён ядром, и «не измерено» было бы
+            // страшнее правды. Здесь нечего измерять — байты уже отданы системе.
+            "освобождена".to_string()
+        } else if un == s.namespaces.unreadable {
             "не измерено".to_string()
         } else if un > 0 {
             format!("{} минимум", hum_u(s.namespaces.unreadable_pss_kb))
@@ -616,7 +621,7 @@ pub fn ns_grid(s: &Snapshot, limit: usize) -> Grid {
             .namespaces
             .blind
             .iter()
-            .any(|(k, _)| *k != namespaces::NsBlind::Gone)
+            .any(|(k, _)| k.hides_live_memory())
         {
             Tone::Blind
         } else {
@@ -1370,6 +1375,7 @@ pub(crate) mod fixture {
             // Все нечитаемые в фикстуре не отдали и `smaps_rollup`, поэтому их PSS
             // не «0», а «неизвестно» — ровно то, что обязан показать грид.
             unreadable_unmeasured: blind_pids.len(),
+            unreadable_released: 0,
             blind: vec![(namespaces::NsBlind::Denied, blind_pids.len())],
             pss_total_kb: procs.iter().map(|p| p.pss_kb).sum(),
             pss_grouped_kb: our_pss + foreign_pss,
@@ -1640,6 +1646,31 @@ mod tests {
             "PSS неизвестен — ноль тут был бы ложью: {row:?}"
         );
         assert_eq!(row.tone, Tone::Blind, "{row:?}");
+    }
+
+    /// Умирающий процесс — не дыра видимости: его `mm` уже освобождён, и ряд обязан
+    /// сказать «освобождена» серым, а не кричать «не измерено» цветом дыры. Иначе
+    /// 30 зомби выглядели бы как сломанные права, что и было прошлым дефектом.
+    #[test]
+    fn test_ns_row_calls_a_dead_process_dead_not_unmeasurable() {
+        let mut s = fx();
+        let n = s.namespaces.unreadable;
+        assert!(n > 0, "фикстура обязана содержать нечитаемых");
+        s.namespaces.blind = vec![(namespaces::NsBlind::Exiting, n)];
+        s.namespaces.unreadable_unmeasured = 0;
+        s.namespaces.unreadable_released = n;
+        let g = ns_grid(&s, 20);
+        let row = g
+            .rows
+            .iter()
+            .find(|r| r.get(0).contains("namespace не прочитан"))
+            .expect("ряд нечитаемых");
+        assert!(row.get(0).contains("умирает"), "{row:?}");
+        assert!(
+            row.get(1).contains("освобождена"),
+            "память уже отдана ядром — «не измерено» было бы страшенее правды: {row:?}"
+        );
+        assert_eq!(row.tone, Tone::Muted, "{row:?}");
     }
 
     /// Главная задача: невидимый нашему namespace cgroup обязан быть назван,
