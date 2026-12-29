@@ -220,7 +220,12 @@ mod tests {
         let tb = starttime(b.id()).expect("stat второго ребёнка");
         assert!(tb > ta, "60 мс — не один такт: {ta} < {tb}");
         let mine = starttime(std::process::id()).expect("свой stat");
-        assert!(mine < ta, "мы старше собственных детей: {mine} < {ta}");
+        // Не «строго раньше»: первый ребёнок мог родиться в том же тике часов ядра,
+        // чем мы сами. Старшинство здесь — «не моложе», ровно как идентичность процесса.
+        assert!(
+            mine <= ta,
+            "мы не имеем права быть моложе своих детей: {mine} > {ta}"
+        );
         for mut c in [a, b] {
             let _ = c.kill();
             let _ = c.wait();
