@@ -57,6 +57,10 @@ struct Cli {
     /// фразы печатаются именно на нём.
     #[arg(long, value_name = "КОД", default_value = "auto", value_parser = parse_lang)]
     lang: String,
+    /// Записывать отладочные сообщения в файл (дозапись). По умолчанию — ничего
+    /// не писать.
+    #[arg(long, value_name = "ПУТЬ")]
+    log_file: Option<PathBuf>,
 }
 
 /// Неизвестный код языка — ошибка запуска, а не тихий `ru`: при исходном языке
@@ -183,6 +187,13 @@ fn main() -> Result<()> {
     // которого локализация не касается, а всё человеческое — включая текст
     // ошибки — обязано выйти на выбранном языке.
     i18n::configure(&cli.lang);
+    // Файловый лог, если просили — до всех развилок, чтобы ловить всё.
+    if let Some(path) = &cli.log_file {
+        if let Err(e) = linux_ram_tool::trace::init(&path.to_string_lossy()) {
+            eprintln!("{e}");
+        }
+    }
+    log::debug!("запуск; log_file={:?}", cli.log_file);
     // Флаг-призрак не имеет права притворяться исполненным, поэтому интервал
     // спрашивается до развилки, где он уже ничего не значит.
     let cadence = cadence(cli.refresh, !cli.json && cli.act.is_none())?;

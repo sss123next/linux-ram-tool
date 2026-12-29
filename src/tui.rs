@@ -1610,6 +1610,10 @@ impl App {
             self.dialog = None;
         }
         let out = self.engine.run(&action, self.dry_run);
+        log::debug!(
+            "[fire] action={action:?} dry_run={} outcome={out}",
+            self.dry_run,
+        );
         let tone = outcome_tone(&out);
         let outcome_str = out.to_string();
         self.status = outcome_str.clone();

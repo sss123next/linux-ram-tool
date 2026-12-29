@@ -370,7 +370,7 @@ pub fn target_for(snap: &Snapshot, plane: Plane, sel: usize, tree: &view::Tree) 
 /// может удалить файл, которого под курсором нет. Идентичность узла ряд тоже несёт:
 /// снятая позже `dev:ino` — отказ, а не удалённый вслепую чужой файл.
 pub fn du_step(at: du::Place, row: &view::DuRow, key: char) -> Result<Action, String> {
-    match row {
+    let r = match row {
         view::DuRow::File { inner, stable, .. }
         | view::DuRow::Leaf { inner, stable, .. } => match key {
             'c' => Ok(Action::RemoveTmpfsFile {
@@ -406,7 +406,9 @@ pub fn du_step(at: du::Place, row: &view::DuRow, key: char) -> Result<Action, St
         view::DuRow::Note(_) => {
             Err("служебная строка: она объясняет список, действий над ней нет".into())
         }
-    }
+    };
+    log::debug!("[du_step] at={at:?} row={row:?} key={key:?} => {r:?}");
+    r
 }
 
 /// Ступень над рядом процессов окна домена (`view::InsideRow`).
