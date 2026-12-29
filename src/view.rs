@@ -1172,7 +1172,11 @@ fn ns_blind_detail(b: &cgroup::BlindSpot) -> Vec<Toned> {
 }
 
 /// Drill-down домена namespace: чем именно он отличается от нашего мира.
-pub fn ns_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
+pub fn ns_detail(
+    s: &Snapshot,
+    sel: usize,
+    inside: Option<&crate::ledger::inside::Inside>,
+) -> Vec<Toned> {
     let Some(d) = s.namespaces.domains.get(sel) else {
         return vec![Toned::new(
             if s.namespaces.unreadable > 0 {
@@ -1237,19 +1241,30 @@ pub fn ns_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
             }
         }
     }
-    let pids = d.pids.len();
-    for pid in d.pids.iter().take(16) {
-        let name = s
-            .owners
-            .processes
-            .iter()
-            .find(|p| p.pid == *pid)
-            .map(|p| p.name.as_str())
-            .unwrap_or("?");
-        out.push(Toned::new(format!("  · pid {pid} {name}"), Tone::Text));
-    }
-    if pids > 16 {
-        out.push(Toned::new(format!("  · …ещё {}", pids - 16), Tone::Muted));
+    match inside.filter(|i| i.leader == d.leader) {
+        Some(i) => out.extend(inside_lines(i)),
+        None => {
+            for pid in d.pids.iter().take(16) {
+                let name = s
+                    .owners
+                    .processes
+                    .iter()
+                    .find(|p| p.pid == *pid)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("?");
+                out.push(Toned::new(format!("  · pid {pid} {name}"), Tone::Text));
+            }
+            if d.pids.len() > 16 {
+                out.push(Toned::new(
+                    format!("  · …ещё {}", d.pids.len() - 16),
+                    Tone::Muted,
+                ));
+            }
+            out.push(Toned::new(
+                "`e` — заглянуть внутрь: внутренние pid, монтирования и tmpfs этого домена",
+                Tone::Muted,
+            ));
+        }
     }
     out.push(Toned::new(
         "удара по домену нет: namespace нельзя ни убить, ни почистить — только его процессы и cgroup",
@@ -1258,6 +1273,189 @@ pub fn ns_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
     out
 }
 
+/// Что видно внутри домена, если заглянуть через `/proc` (клавиша `e`).
+///
+/// Отрисовка ровно того, что измерил `ledger::inside`: никакого «0» на месте отказа —
+/// `mounts_err`, `pids_err` и `unreadable` выходят отдельными строками, потому что
+/// пустой список маунтов при прочитанном с ошибкой `mountinfo` означал бы «внутри
+/// чисто», чего мы не знаем.
+pub fn inside_lines(i: &crate::ledger::inside::Inside) -> Vec<Toned> {
+    let mut out = vec![Toned::new(
+        format!("внутри домена (через /proc/{} , без setns)", i.leader),
+        Tone::Header,
+    )];
+    out.push(Toned::new(
+        "цифры сняты по нажатию `e`: live-обновление их не трогает, нажмите заново",
+        Tone::Muted,
+    ));
+    // Участники: наш номер и тот, что процесс видит сам.
+    if i.pids.is_empty() {
+        out.push(Toned::new(
+            format!(
+                "участники: {} прочитано, {} — ни одного внутреннего номера не видно",
+                i.pids.len(),
+                i.probed
+            ),
+            Tone::Blind,
+        ));
+    } else {
+        out.push(Toned::new(
+            format!(
+                "участники: {} прочитано из {} · {}",
+                i.pids.len(),
+                i.probed,
+                if i.own_pid_ns {
+                    "pid namespace наш — внутренние номера совпадают с нашими"
+                } else {
+                    "свой pid namespace: ниже «внутри» — как процесс называет сам себя"
+                }
+            ),
+            Tone::Text,
+        ));
+        for p in i.pids.iter().take(16) {
+            let inner = match p.inner {
+                Some(n) if i.own_pid_ns || n == p.outer => String::new(),
+                Some(n) => format!(" → внутри {n}"),
+                None => " → внутри ?".to_string(),
+            };
+            let levels = if p.levels > 2 {
+                format!(" · вложенность pid ns {}", p.levels)
+            } else {
+                String::new()
+            };
+            let mem = match p.pss_kb {
+                Some(kb) => hum_u(kb),
+                None => "PSS не измерено".into(),
+            };
+            out.push(Toned::new(
+                format!("  · pid {}{}{} {} · {mem}", p.outer, inner, levels, p.name),
+                Tone::Text,
+            ));
+        }
+        if i.pids.len() > 16 {
+            out.push(Toned::new(
+                format!("  · …ещё {}", i.pids.len() - 16),
+                Tone::Muted,
+            ));
+        }
+    }
+    if let Some(e) = &i.pids_err {
+        out.push(Toned::new(
+            format!("  ! {e}: этих процессов внутри не видно, их память всё равно в итоге"),
+            Tone::Warn,
+        ));
+    }
+    // Монтирования.
+    match &i.mounts_err {
+        Some(e) => out.push(Toned::new(
+            format!("монтирования: не прочитаны ({e}) — «внутри чисто» из этого не следует"),
+            Tone::Bad,
+        )),
+        None => {
+            let same = i.volatile_mounts.saturating_sub(i.tmpfs.len());
+            out.push(Toned::new(
+                format!(
+                    "монтирования: {} · tmpfs/ramfs {} — только они держат RAM",
+                    i.mounts.len(),
+                    i.volatile_mounts
+                ),
+                Tone::Text,
+            ));
+            if same > 0 {
+                // Отдельной строкой, а не хвостом: хвост съедает ширина панели, а это
+                // ровно то, что не даёт перевести список маунтов в сумму.
+                out.push(Toned::new(
+                    format!(
+                        "разных ФС {} · {} точек повторяют их — память учтена один раз",
+                        i.tmpfs.len(),
+                        same
+                    ),
+                    Tone::Muted,
+                ));
+            }
+        }
+    }
+    for t in &i.tmpfs {
+        let used = match (t.used_kb, t.total_kb) {
+            (Some(u), Some(total)) => format!("занято {} из {}", hum_u(u), hum_u(total)),
+            _ => "занято: statvfs не дал — это не ноль".to_string(),
+        };
+        let entries = match t.entries {
+            Some(n) if t.files.is_empty() => format!("{n} записей, ни одной файлом не является"),
+            Some(n) => format!("{n} записей"),
+            None => "содержимое не видно".into(),
+        };
+        out.push(Toned::new(
+            format!(
+                "  · {}{} [{}] — {used} · {entries}",
+                t.mountpoint,
+                if t.also.is_empty() {
+                    String::new()
+                } else {
+                    format!(" +{}", t.also.len())
+                },
+                t.dev,
+            ),
+            if t.used_kb.unwrap_or(0) > 0 {
+                Tone::Warn
+            } else {
+                Tone::Text
+            },
+        ));
+        if !t.also.is_empty() {
+            let shown = t
+                .also
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rest = t.also.len().saturating_sub(4);
+            out.push(Toned::new(
+                format!(
+                    "      та же ФС в других точках: {shown}{}",
+                    if rest > 0 {
+                        format!(", …ещё {rest}")
+                    } else {
+                        String::new()
+                    }
+                ),
+                Tone::Muted,
+            ));
+        }
+        for (name, size) in &t.files {
+            let sz = size.map_or("не файл".into(), hum_u);
+            out.push(Toned::new(format!("      · {name} — {sz}"), Tone::Muted));
+        }
+        if t.truncated {
+            out.push(Toned::new(
+                format!(
+                    "      · …показаны крупнейшие {}, всего {} — список обрезали мы",
+                    crate::ledger::inside::MAX_FILES,
+                    t.entries.unwrap_or(0)
+                ),
+                Tone::Muted,
+            ));
+        }
+        if let Some(e) = &t.unreadable {
+            out.push(Toned::new(
+                format!("      ! содержимое недоступно ({e}) через {}", t.via),
+                Tone::Bad,
+            ));
+        }
+    }
+    if let Some(e) = &i.root_err {
+        out.push(Toned::new(
+            format!("  ! корень его mount namespace читается не целиком ({e})"),
+            Tone::Warn,
+        ));
+    }
+    out.push(Toned::new(
+        "удалять файлы tmpfs отсюда — путь через /proc/<pid>/root: то же самое дерево, тот же RAM",
+        Tone::Muted,
+    ));
+    out
+}
 pub fn shmem_detail(s: &Snapshot, sel: usize) -> Vec<Toned> {
     let mut out = Vec::new();
     let mut mounts: Vec<_> = s.owners.tmpfs.iter().collect();
@@ -2291,5 +2489,67 @@ mod tests {
             "нет родителя — нет и сворачивания"
         );
         assert!(top.folded.is_empty());
+    }
+
+    /// «Внутри недоступно» обязано доехать до экрана отказом, а не пустотой: пустой
+    /// drill-down читается как «в домене чисто», что ровно то же враньё, что и `0`
+    /// вместо «недоступно» в любом другом месте.
+    #[test]
+    fn test_inside_detail_renders_refusal_not_emptiness() {
+        use crate::ledger::inside::{InnerTmpfs, Inside};
+        let i = Inside {
+            leader: 4242,
+            own_pid_ns: false,
+            pids: Vec::new(),
+            pids_err: Some("не прочитано 2 (EACCES)".into()),
+            mounts: Vec::new(),
+            mounts_err: Some("EACCES (permission denied)".into()),
+            tmpfs: vec![InnerTmpfs {
+                mountpoint: "/dev/shm".into(),
+                dev: "0:37".into(),
+                also: vec!["/tmp/x".into()],
+                via: "/proc/4242/root/dev/shm".into(),
+                used_kb: None,
+                total_kb: None,
+                files: Vec::new(),
+                truncated: false,
+                entries: None,
+                unreadable: Some("EACCES (permission denied)".into()),
+            }],
+            volatile_mounts: 2,
+            root_err: Some("EACCES (permission denied)".into()),
+            probed: 2,
+        };
+        let v = inside_lines(&i);
+        assert!(!v.is_empty(), "отказ — не повод рисовать пусто");
+        let text: String = v
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("+1 [0:37]"),
+            "повторная точка помечена при своей ФС, а не отдельной строкой:\n{text}"
+        );
+        assert!(
+            text.contains("та же ФС в других точках: /tmp/x"),
+            "повторная точка обязана быть названа:\n{text}"
+        );
+        assert!(
+            text.contains("EACCES"),
+            "причина обязана быть названа:\n{text}"
+        );
+        assert!(
+            text.contains("не прочитано 2"),
+            "пропущенные участники:\n{text}"
+        );
+        assert!(
+            text.contains("statvfs не дал"),
+            "неизмеренный tmpfs — вопрос, не ноль:\n{text}"
+        );
+        assert!(
+            v.iter().any(|l| l.tone == Tone::Bad),
+            "отказ обязан выглядеть отказом:\n{text}"
+        );
     }
 }

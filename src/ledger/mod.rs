@@ -10,6 +10,7 @@
 //! не учитывают вовсе: это другая подсистема ядра, у неё нет ни одного счётчика байт.
 
 pub mod cgroup;
+pub mod inside;
 pub mod kernel;
 pub mod meminfo;
 pub mod namespaces;

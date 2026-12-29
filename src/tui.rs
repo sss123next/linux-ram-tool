@@ -66,6 +66,16 @@ impl Plane {
         }
     }
 
+    /// Клавиша **просмотра** этой плоскости. В `steps_hint` её нет намеренно: ступень
+    /// лестницы что-то исполняет, а эта только читает, и смешивать их — значить
+    /// врать про «нет доступных действий» там, где их правда нет.
+    pub fn peek_hint(self) -> &'static str {
+        match self {
+            Plane::Ns => "e внутрь домена",
+            _ => "",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Plane::Balance => "баланс",
@@ -108,6 +118,10 @@ pub struct App {
     /// памяти. Состояние живёт здесь и уходит и в грид, и в drill-down, и в цели:
     /// порядок рядов и порядок адресатов обязаны быть одним и тем же порядком.
     pub cgroups: view::Tree,
+    /// Что нашли «внутри» домена namespaces. Хранится вместе с `leader`: снимок
+    /// обновился, домен мог уехать, и кэш обязан либо совпасть с ним, либо молчать —
+    /// показать содержимое чужого домена под нашим курсором хуже, чем не показать ничего.
+    pub inside: Option<(u32, crate::ledger::inside::Inside)>,
     pub theme: Theme,
     pub engine: Engine,
     pub journal: Journal,
@@ -132,6 +146,7 @@ impl App {
             pending: None,
             dry_run: true,
             cgroups: view::Tree::default(),
+            inside: None,
             theme,
             engine,
             journal: Journal::default(),
@@ -161,7 +176,9 @@ impl App {
             Plane::Balance => view::balance_detail(&self.snap, self.sel),
             Plane::Processes => view::process_detail(&self.snap, self.sel),
             Plane::Cgroup => view::cgroup_detail(&self.snap, self.sel, &self.cgroups),
-            Plane::Ns => view::ns_detail(&self.snap, self.sel),
+            Plane::Ns => {
+                view::ns_detail(&self.snap, self.sel, self.inside.as_ref().map(|(_, i)| i))
+            }
             Plane::Shmem => view::shmem_detail(&self.snap, self.sel),
             Plane::Caps => view::cap_detail(&self.snap, self.sel),
         }
@@ -221,6 +238,9 @@ impl App {
     /// Живой снимок: `/proc` + обход cgroup-дерева. Дорого, поэтому по таймеру.
     pub fn refresh(&mut self) -> Result<()> {
         self.snap = crate::ledger::snapshot()?;
+        // Снимок новый — «внутри» снято со старого: пусть лучше исчезнет, чем
+        // висит под курсором, который теперь показывает другой мир.
+        self.inside = None;
         // Права и отсчёт RAM относятся к моменту действия: пересобираем движок.
         self.engine = Engine::new(&self.snap);
         self.clamp_sel(self.selectable());
@@ -444,6 +464,49 @@ impl App {
                                 Tone::Muted,
                             );
                         }
+                    }
+                }
+                false
+            }
+            // `e` — «заглянуть внутрь» домена: внутренние pid, монтирования его
+            // mount namespace и tmpfs с содержимым. Отдельное нажатие, а не кадр:
+            // `read_dir` по чужим tmpfs в каждом тике — обход чужих деревьев без
+            // единой на то просьбы. Здесь только чтение: ничего не взводится.
+            KeyCode::Char('e') if self.plane == Plane::Ns => {
+                self.pending = None;
+                let target = self
+                    .snap
+                    .namespaces
+                    .domains
+                    .get(self.sel)
+                    .map(|d| (d.leader, d.pids.clone(), d.ours, d.leader_name.clone()));
+                match target {
+                    None => self.say("под курсором нет домена", Tone::Warn),
+                    Some((leader, pids, ours, name)) => {
+                        let table: std::collections::HashMap<u32, u64> = self
+                            .snap
+                            .owners
+                            .processes
+                            .iter()
+                            .map(|p| (p.pid, p.pss_kb))
+                            .collect();
+                        let found = crate::ledger::inside::inspect(leader, &pids, ours, &|pid| {
+                            table.get(&pid).copied()
+                        });
+                        let msg = format!(
+                            "{name}: участников {} · монтирований {} · tmpfs {}",
+                            found.pids.len(),
+                            found.mounts.len(),
+                            found.tmpfs.len()
+                        );
+                        match found.mounts_err.as_ref().or(found.pids_err.as_ref()) {
+                            None => self.say(format!("{msg} · снято по нажатию `e`"), Tone::Ok),
+                            Some(why) => {
+                                self.say(format!("{msg} · прочитано не всё: {why}"), Tone::Warn)
+                            }
+                        }
+                        self.detail = true;
+                        self.inside = Some((leader, found));
                     }
                 }
                 false
@@ -775,7 +838,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     if !steps.is_empty() {
         spans.push(Span::styled(format!("· {steps} · "), muted));
     }
-    spans.push(Span::styled("· i подробности · c ", muted));
+    let peek = app.plane.peek_hint();
+    if !peek.is_empty() {
+        spans.push(Span::styled(format!("· {peek} "), muted));
+    }
+    spans.push(Span::styled("· c ", muted));
     spans.push(Span::styled(
         if app.dry_run {
             "(dry-run)"
@@ -1633,6 +1700,53 @@ mod tests {
             text.contains(want.trim_end()),
             "выбранная строка «{want}» не доехала до экрана (окно {})",
             a.viewport
+        );
+    }
+
+    /// `e` — только читает: ничего не взводится, кэш привязан к снятому домену, а
+    /// найденное обязано доехать и до экрана, и до подписи кадра.
+    #[test]
+    fn test_peek_inside_reads_caches_and_never_arms() {
+        let mut a = app();
+        a.on_key(KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(a.plane, Plane::Ns);
+        a.sel = 0;
+        a.detail = true;
+        let leader = a.snap.namespaces.domains[0].leader;
+        let before = a.frame_sig(100, 30);
+        a.on_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(a.pending.is_none(), "`e` не имеет права взводить действие");
+        let (_, found) = a.inside.clone().expect("содержимое обязано закешироваться");
+        assert_eq!(found.leader, leader, "кэш привязан к снятому домену");
+        assert!(a.detail, "найденное показывается сразу");
+        let text: String = a
+            .detail_lines()
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("внутри домена"), "{text}");
+        assert_ne!(
+            a.frame_sig(100, 30),
+            before,
+            "новое содержимое — новый кадр"
+        );
+        // Курсор уехал на другой домен: чужой кэш обязан молчать, а не выдавать
+        // содержимое первого домена за содержимое второго.
+        a.sel = 1;
+        let other: String = a
+            .detail_lines()
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !other.contains("внутри домена"),
+            "кэш одного домена не имеет права показываться под другим:\n{other}"
+        );
+        assert!(
+            other.contains("заглянуть внутрь"),
+            "предложение сделать это обязано остаться:\n{other}"
         );
     }
 }
