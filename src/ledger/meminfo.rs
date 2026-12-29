@@ -37,7 +37,26 @@ pub fn parse(text: &str) -> MemInfo {
 }
 
 pub fn read() -> anyhow::Result<MemInfo> {
-    Ok(parse(&std::fs::read_to_string("/proc/meminfo")?))
+    let mut mi = parse(&std::fs::read_to_string("/proc/meminfo")?);
+    // Zspages (zsmalloc, используется zram) нет в /proc/meminfo —
+    // читаем из /proc/vmstat. Если vmstat недоступен или поле
+    // отсутствует — Zspages останется None и уйдёт в unaccounted.
+    if let Ok(vmstat) = std::fs::read_to_string("/proc/vmstat") {
+        for line in vmstat.lines() {
+            let (key, val) = match line.split_once(' ') {
+                Some((k, v)) => (k.trim(), v.trim()),
+                None => continue,
+            };
+            if key == "nr_zspages" {
+                if let Ok(pages) = val.parse::<u64>() {
+                    // vmstat считает в страницах → переводим в KiB
+                    mi.fields.insert("Zspages".to_string(), pages * 4);
+                }
+                break;
+            }
+        }
+    }
+    Ok(mi)
 }
 
 #[cfg(test)]

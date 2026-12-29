@@ -1,4 +1,8 @@
-//! Ядро: закрытая идентичность баланса, выведенная из `fs/proc/meminfo.c` (ядро 7.3.10).
+//! Ядро: закрытая идентичность баланса.
+//!
+//! Поля из `/proc/meminfo` (`fs/proc/meminfo.c`) — основная статья. `Zspages`
+//! дополнительно читается из `/proc/vmstat` (`nr_zspages`): страницы zsmalloc,
+//! используемые zram, не представлены в meminfo.
 //!
 //! `MemTotal − MemFree = Σ BALANCE_FIELDS + unaccounted`
 //!
@@ -26,6 +30,7 @@ pub const BALANCE_FIELDS: &[&str] = &[
     "Balloon",
     "HardwareCorrupted",
     "Bounce",
+    "Zspages",
 ];
 
 /// Слагаемое баланса. `None` — поле отсутствует в meminfo (другая конфигурация ядра),
