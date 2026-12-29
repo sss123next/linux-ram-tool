@@ -552,46 +552,33 @@ fn plan(
 fn unlink(path: &Path, shown: &str, out: &mut Deletion) {
     match std::fs::remove_file(path) {
         Ok(()) => {
-            eprintln!("[du::unlink] OK path={path:?}");
             out.files += 1;
         }
-        Err(e) => {
-            let err = errno_of(&e);
-            eprintln!("[du::unlink] FAIL path={path:?} err={err}");
-            out.failed.push((shown.to_owned(), err));
-        }
+        Err(e) => out.failed.push((shown.to_owned(), errno_of(&e))),
     }
 }
 
 /// Удаляет узел tmpfs. `want` — идентичность из замера: если узел под курсором
 /// заменили, удалять нельзя даже по «правильному» пути.
 pub fn remove(at: Place, inner: &str, want: Option<Stable>, target: Target) -> Deletion {
-    eprintln!(
-        "[du::remove] at={:?} inner={:?} want={:?} target={:?}",
-        at, inner, want, target
-    );
     let mut out = Deletion::default();
     if !is_inner_path(inner) {
         out.err = Some("ждём абсолютный путь внутри namespace без «..»".to_owned());
-        eprintln!("[du::remove] FAIL is_inner_path");
         return out;
     }
     if inner == "/" {
         out.err = Some("корень namespace'а — не файл: ждём конкретный путь".to_owned());
-        eprintln!("[du::remove] FAIL inner=/");
         return out;
     }
     // Сначала — самое грубое: не tmpfs. Проверка идёт до всего остального,
     // потому что она одна решает, имеем ли мы право тут что-либо удалять.
     match volatile(at, inner) {
-        Ok(Some(kind)) => eprintln!("[du::remove] volatile OK kind={kind}"),
+        Ok(Some(_)) => {}
         Ok(None) => {
             out.err = Some(format!("{inner} — не tmpfs/ramfs: с диска не удаляем"));
-            eprintln!("[du::remove] FAIL volatile=None");
             return out;
         }
         Err(e) => {
-            eprintln!("[du::remove] FAIL volatile={e:?}");
             out.err = Some(e);
             return out;
         }
@@ -599,13 +586,9 @@ pub fn remove(at: Place, inner: &str, want: Option<Stable>, target: Target) -> D
     // Точка монтирования — не файл: удалив её содержимое, мы вычистили бы чужую
     // ФС целиком, а сама проверка без списка точек невозможна.
     let points = match mount_points(at) {
-        Ok(points) => {
-            eprintln!("[du::remove] mount_points OK count={}", points.len());
-            points
-        }
+        Ok(points) => points,
         Err(e) => {
             out.err = Some(format!("точки монтирования не прочитаны: {e}"));
-            eprintln!("[du::remove] FAIL mount_points={e:?}");
             return out;
         }
     };
@@ -613,50 +596,26 @@ pub fn remove(at: Place, inner: &str, want: Option<Stable>, target: Target) -> D
         out.err = Some(format!(
             "{inner} — точка монтирования: файлы не трогаем, снимает маунты не этот инструмент"
         ));
-        eprintln!("[du::remove] FAIL is_mountpoint");
         return out;
     }
     let shown = Path::new(inner);
     let outer = at.outer_path(shown);
-    eprintln!("[du::remove] outer={:?}", outer);
     let meta = match std::fs::symlink_metadata(&outer) {
-        Ok(meta) => {
-            eprintln!(
-                "[du::remove] symlink_metadata OK dev={} ino={} is_dir={} blocks={}",
-                meta.dev(),
-                meta.ino(),
-                meta.is_dir(),
-                meta.blocks()
-            );
-            meta
-        }
+        Ok(meta) => meta,
         Err(e) => {
             out.err = Some(format!("{}: {}", at.outer(inner), errno_of(&e)));
-            eprintln!("[du::remove] FAIL symlink_metadata={e:?}");
             return out;
         }
     };
     if let Some(want) = want {
         if want.dev != meta.dev() || want.ino != meta.ino() {
-            let msg = format!(
+            out.err = Some(format!(
                 "{inner} — узел под курсором заменили с момента замера (inode {} → {}): снимите дерево заново (`e`)",
                 want.ino,
                 meta.ino()
-            );
-            eprintln!(
-                "[du::remove] FAIL want mismatch: dev {}≠{} ino {}≠{}",
-                want.dev,
-                meta.dev(),
-                want.ino,
-                meta.ino()
-            );
-            out.err = Some(msg);
+            ));
             return out;
         }
-        eprintln!(
-            "[du::remove] want check OK dev={} ino={}",
-            want.dev, want.ino
-        );
     }
     let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
     match (target, is_dir) {
