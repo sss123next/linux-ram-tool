@@ -774,6 +774,10 @@ pub struct Engine {
     pub roots: Vec<String>,
     /// `used_kb` до действия — эффект измеряем, а не предполагаем.
     pub used_before_kb: u64,
+    /// Предел обхода деревьев tmpfs (`--du-budget`, `--du-depth`, `--du-per-dir`).
+    /// Удаление обязано ходить в тот же бюджет, что и браузер на экране: иначе
+    /// дерево посмотрится, а удалить его откажутся.
+    pub du_budget: du::Budget,
     /// Момент старта каждого процесса из снимка. Нужен, чтобы понять: номер, по
     /// которому мы целимся, всё ещё принадлежит той же задаче.
     identity: HashMap<u32, u64>,
@@ -789,6 +793,7 @@ impl Engine {
             guard: Guard::current(),
             roots: tmpfs_roots(snap),
             used_before_kb: snap.balance.used_kb,
+            du_budget: du::Budget::default(),
             identity: snap
                 .owners
                 .processes
@@ -926,12 +931,20 @@ impl Engine {
             Action::Chill { pid } => madvise_pid(*pid, libc::MADV_COLD, "MADV_COLD"),
             Action::Pageout { pid } => madvise_pid(*pid, libc::MADV_PAGEOUT, "MADV_PAGEOUT"),
             Action::ReapGhosts { pid } => reap_ghosts(*pid),
-            Action::RemoveTmpfsFile { at, path, want } => {
-                du_report(du::remove(*at, path, *want, du::Target::File))
-            }
-            Action::RemoveTmpfsTree { at, path, want } => {
-                du_report(du::remove(*at, path, *want, du::Target::Tree))
-            }
+            Action::RemoveTmpfsFile { at, path, want } => du_report(du::remove(
+                *at,
+                path,
+                *want,
+                du::Target::File,
+                &self.du_budget,
+            )),
+            Action::RemoveTmpfsTree { at, path, want } => du_report(du::remove(
+                *at,
+                path,
+                *want,
+                du::Target::Tree,
+                &self.du_budget,
+            )),
             Action::RemoveShm { shmid } => shm_rmid(*shmid),
             Action::Enter { pid } => crate::enter::enter(*pid).summary(),
         };

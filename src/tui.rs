@@ -214,6 +214,10 @@ pub struct App {
     /// вернётся туда, где был, а курсор при смене плоскости возвращается в 0 (см.
     /// `set_plane`) и в деревне тоже.
     pub du: du::Browser,
+    /// Предел обхода деревьев tmpfs (`--du-budget`, `--du-depth`, `--du-per-dir`).
+    /// Живёт отдельно от браузера и движка, потому что оба пересобираются на refresh
+    /// (движок — в `refresh`), а бюджет — это настройка запуска, а не состояние снимка.
+    pub du_budget: du::Budget,
     pub theme: Theme,
     /// Активный язык — зеркало [`crate::i18n`] в состоянии `App`. Язык живёт в
     /// глобальном состоянии процесса, но подпись кадра обязана быть функцией
@@ -310,6 +314,7 @@ impl App {
             inside: None,
             win: None,
             du: du::Browser::new(du::Place::Ours),
+            du_budget: du::Budget::default(),
             theme,
             lang: crate::i18n::code(),
             cadence: Cadence::default(),
@@ -371,6 +376,9 @@ impl App {
     /// Вкладка tmpfs без снятого списка filesystem'ов — снять его сейчас, на
     /// нажатии. В каждый кадр этого делать нельзя: дёшево только `refresh_roots`.
     fn ensure_du_win(&mut self) {
+        // Бюджет копируем до захвата `self.win`: поле — настройка запуска, а не
+        // состояние окна, и окно домена обязано получить тот же предел.
+        let budget = self.du_budget;
         let Some(w) = self.win.as_mut() else {
             return;
         };
@@ -379,7 +387,10 @@ impl App {
         }
         let carrier = w.carrier();
         if !matches!(w.du.as_ref(), Some(b) if b.at.probe_pid() == carrier) {
-            w.du = Some(du::Browser::new(du::Place::Through(carrier)));
+            w.du = Some(du::Browser::with_budget(
+                du::Place::Through(carrier),
+                budget,
+            ));
         }
     }
 
@@ -1538,6 +1549,8 @@ impl App {
         self.snap = crate::ledger::snapshot()?;
         // Права и отсчёт RAM относятся к моменту действия: пересобираем движок.
         self.engine = Engine::new(&self.snap);
+        // Бюджет — настройка запуска, а не состояние снимка: переживаёт пересборку.
+        self.engine.du_budget = self.du_budget;
         // Снимок новый — «внутри» снято со старого: пусть лучше исчезнет, чем
         // висит под курсором, который теперь показывает другой мир.
         self.inside = None;
@@ -2607,10 +2620,16 @@ fn backoff(skips: u32, interval: Duration) -> Duration {
 /// будильник совсем: данные придут только по `r`, и режим подписан в строке
 /// состояния. `event::poll` возвращается на первой же клавише, поэтому отзывчивость
 /// от ожидания не страдает.
-pub fn run(theme: Theme, cadence: Cadence, mouse: bool) -> Result<()> {
+pub fn run(theme: Theme, cadence: Cadence, mouse: bool, du_budget: du::Budget) -> Result<()> {
     let mut app = App::with_theme(crate::ledger::snapshot()?, theme);
     app.cadence = cadence;
     app.mouse = mouse;
+    // Бюджет — настройка командной строки и обязана доехать до всех трёх мест,
+    // которые его читают: браузер (экран), движок (удаление) и поле `App`
+    // (пере-применение при пересборке движка на refresh).
+    app.du_budget = du_budget;
+    app.engine.du_budget = du_budget;
+    app.du.budget = du_budget;
     let mut term = setup(mouse)?;
     let mut last_sig = String::new();
     let mut skips = 0u32;

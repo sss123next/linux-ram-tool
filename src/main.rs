@@ -5,6 +5,7 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use linux_ram_tool::control::{Action, Engine, Journal};
 use linux_ram_tool::i18n;
+use linux_ram_tool::ledger::du;
 use linux_ram_tool::theme::{Theme, ThemeName};
 use linux_ram_tool::tui::Cadence;
 
@@ -19,6 +20,19 @@ const REFRESH_HELP: &str =
     "Интервал live-обновления снапшота в TUI, сек, либо `manual` — обновлять \
                             только по `r` (по умолчанию 10; на тишине опрос растягивается вдвое \
                             за пропуск, но не дальше минуты)";
+
+/// Тексты помощи бюджетов обхода живут константами по тому же правилу, что и
+/// [`REFRESH_HELP`]: тест сверяет обещанное в `--help` с пределами, которые
+/// действительно стоят по умолчанию в коде [`du::Budget`], а не с теми, что были
+/// на момент правки строки помощи. Числа — без разделителей разрядов: именно так
+/// они печатаются из кода.
+const DU_BUDGET_HELP: &str = "Предел обхода деревьев tmpfs в TUI — всего узлов на весь \
+                            обход, не на каталог (по умолчанию 200000; что сверх — срезается, \
+                            и срез называется словами)";
+const DU_DEPTH_HELP: &str = "Глубина вложенности обхода деревьев tmpfs в TUI, уровней \
+                            (по умолчанию 12; глубже обход останавливается и говорит об этом)";
+const DU_PER_DIR_HELP: &str = "Сколько записей показывать в одном каталоге при обходе \
+                            деревьев tmpfs в TUI (по умолчанию 2000; остальное срезается)";
 
 #[derive(Parser)]
 #[command(about = "RAM monitoring and management — full accounting ledger")]
@@ -49,6 +63,20 @@ struct Cli {
         help = REFRESH_HELP
     )]
     refresh: Option<Cadence>,
+    /// Пределы обхода деревьев tmpfs. Принимается только для TUI: дерево там
+    /// открывается клавишей `Enter`, а в `--json`/`--act` его нет вовсе —
+    /// флаг-призрак отказывается словами (см. [`du_budget_of`]).
+    #[arg(long, value_name = "УЗЛЫ", value_parser = parse_du_count, help = DU_BUDGET_HELP)]
+    du_budget: Option<usize>,
+    #[arg(long, value_name = "ГЛУБИНА", value_parser = parse_du_depth, help = DU_DEPTH_HELP)]
+    du_depth: Option<u8>,
+    #[arg(
+        long,
+        value_name = "ЗАПИСИ",
+        value_parser = parse_du_count,
+        help = DU_PER_DIR_HELP
+    )]
+    du_per_dir: Option<usize>,
     /// Палитра TUI: edge | dark | light (переключается на `t`).
     #[arg(long, value_name = "ТЕМА", default_value = "edge", value_parser = parse_theme)]
     theme: ThemeName,
@@ -112,6 +140,43 @@ fn parse_refresh(s: &str) -> Result<Cadence, String> {
     Ok(Cadence::Timed(Duration::from_secs(secs)))
 }
 
+/// Число для бюджетов обхода (`--du-budget`, `--du-per-dir`): целое больше нуля.
+/// Магического нуля здесь нет по тому же правилу, что и у [`parse_refresh`]: ноль
+/// означает «не смотреть вовсе» — весь обход съедается срезом, а не экономится.
+fn parse_du_count(s: &str) -> Result<usize, String> {
+    let value = s.trim();
+    let n = value
+        .parse::<usize>()
+        .map_err(|_| format!("ждём целое число больше нуля, а не «{value}»"))?;
+    if n == 0 {
+        return Err(
+            "ноль узлов — это не бюджет, а запрет смотреть: весь обход съест срез".to_owned(),
+        );
+    }
+    Ok(n)
+}
+
+/// Глубина вложенности (`--du-depth`): от 1 до [`u8::MAX`] — уровень хранится в
+/// `u8`, и молчаливое усечение «300 → 44» было бы той самой подменой числа,
+/// против которой в этом проекте всё. Границы названы отказом словами.
+fn parse_du_depth(s: &str) -> Result<u8, String> {
+    let value = s.trim();
+    let n = value.parse::<i64>().map_err(|_| {
+        format!(
+            "ждём целое число глубины от 1 до {}, а не «{value}»",
+            u8::MAX
+        )
+    })?;
+    if !(1..=u8::MAX as i64).contains(&n) {
+        return Err(format!(
+            "глубина обязана быть от 1 до {}: ноль — это «не входить никуда», а за {} уровня не хранится",
+            u8::MAX,
+            u8::MAX
+        ));
+    }
+    Ok(n as u8)
+}
+
 /// Расхождение имеет смысл только там, где есть цикл: в `--json` и `--act` снимок
 /// снимается один раз. Молча проигнорированный флаг врёт в ту же сторону, что и
 /// молчаливый ноль, поэтому отказ называется словами.
@@ -124,6 +189,30 @@ fn cadence(refresh: Option<Cadence>, interactive: bool) -> Result<Cadence> {
         (Some(c), true) => Ok(c),
         (None, _) => Ok(Cadence::default()),
     }
+}
+
+/// Бюджет обхода собирается из трёх независимых флагов поверх дефолтов кода и
+/// живёт только там, где есть дерево tmpfs: `--json` печатает снимок один раз, а
+/// грамматика [`ACT_HELP`] удаления деревьев не знает вовсе. Флаг-призрак
+/// отказывается словами по образцу [`cadence`], а не кивает молча.
+fn du_budget_of(
+    nodes: Option<usize>,
+    depth: Option<u8>,
+    per_dir: Option<usize>,
+    interactive: bool,
+) -> Result<du::Budget> {
+    if !interactive && (nodes.is_some() || depth.is_some() || per_dir.is_some()) {
+        bail!(
+            "--du-budget, --du-depth и --du-per-dir работают только в TUI: \
+             в --json и --act дерево tmpfs не открывается"
+        );
+    }
+    let base = du::Budget::default();
+    Ok(du::Budget {
+        nodes: nodes.unwrap_or(base.nodes),
+        depth: depth.unwrap_or(base.depth),
+        per_dir: per_dir.unwrap_or(base.per_dir),
+    })
 }
 
 /// Разбор `--act`. Формат намеренно плоский: действие должно читаться в истории shell.
@@ -194,9 +283,11 @@ fn main() -> Result<()> {
         }
     }
     log::debug!("запуск; log_file={:?}", cli.log_file);
-    // Флаг-призрак не имеет права притворяться исполненным, поэтому интервал
-    // спрашивается до развилки, где он уже ничего не значит.
-    let cadence = cadence(cli.refresh, !cli.json && cli.act.is_none())?;
+    // Флаги-призраки не имеют права притворяться исполненными, поэтому настройки
+    // спрашиваются до развилки, где они уже ничего не значат.
+    let interactive = !cli.json && cli.act.is_none();
+    let cadence = cadence(cli.refresh, interactive)?;
+    let du_budget = du_budget_of(cli.du_budget, cli.du_depth, cli.du_per_dir, interactive)?;
     if cli.json {
         println!(
             "{}",
@@ -224,7 +315,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    linux_ram_tool::tui::run(Theme::of(cli.theme), cadence, !cli.no_mouse)?;
+    linux_ram_tool::tui::run(Theme::of(cli.theme), cadence, !cli.no_mouse, du_budget)?;
     Ok(())
 }
 
@@ -434,6 +525,64 @@ mod tests {
         assert!(
             err.contains("--json") && err.contains("--act"),
             "отказ обязан назвать режимы, где интервала нет: {err}"
+        );
+    }
+
+    /// Бюджеты обхода — настоящие настройки запуска, а не украшение: каждое число
+    /// больше нуля, глубина в пределах `u8`, живут только в TUI и обещают в
+    /// `--help` ровно те пределы, что стоят по умолчанию в коде [`du::Budget`] —
+    /// образцом служит проверка у `--refresh`.
+    #[test]
+    fn test_du_flags_are_positive_tui_only_and_agree_with_help() {
+        assert_eq!(parse_du_count("123").unwrap(), 123);
+        assert_eq!(parse_du_count(" 7 ").unwrap(), 7, "пробел — не опечатка");
+        assert!(
+            parse_du_count("0").is_err(),
+            "ноль узлов — запрет смотреть, а не бюджет"
+        );
+        assert!(parse_du_count("-5").is_err());
+        assert!(parse_du_count("дерево").is_err());
+
+        assert_eq!(parse_du_depth("12").unwrap(), 12);
+        assert_eq!(parse_du_depth(" 3 ").unwrap(), 3, "пробел — не опечатка");
+        for bad in ["0", "-1", "256", "глубина"] {
+            assert!(
+                parse_du_depth(bad).is_err(),
+                "{bad} — не глубина: ноль и «не входить никуда» одно и то же"
+            );
+        }
+
+        let base = du::Budget::default();
+        assert!(
+            DU_BUDGET_HELP.contains(&base.nodes.to_string()),
+            "--help обещает не тот предел узлов, что в коде: {DU_BUDGET_HELP}"
+        );
+        assert!(
+            DU_DEPTH_HELP.contains(&base.depth.to_string()),
+            "--help обещает не ту глубину, что в коде: {DU_DEPTH_HELP}"
+        );
+        assert!(
+            DU_PER_DIR_HELP.contains(&base.per_dir.to_string()),
+            "--help обещает не тот предел записей, что в коде: {DU_PER_DIR_HELP}"
+        );
+
+        // Без флагов — дефолты кода; заданный флаг меняет только своё поле.
+        let b = du_budget_of(None, None, None, true).unwrap();
+        assert_eq!(
+            (b.nodes, b.depth, b.per_dir),
+            (base.nodes, base.depth, base.per_dir)
+        );
+        let b = du_budget_of(Some(50_000), None, Some(10), true).unwrap();
+        assert_eq!(b.nodes, 50_000);
+        assert_eq!(b.depth, base.depth, "чужой предел не имеет права уехать");
+        assert_eq!(b.per_dir, 10);
+
+        let err = du_budget_of(Some(1), None, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--json") && err.contains("--act"),
+            "отказ обязан назвать режимы, где дерева нет: {err}"
         );
     }
 }

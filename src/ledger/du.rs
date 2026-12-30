@@ -181,10 +181,11 @@ impl Entry {
     }
 }
 
-/// Предел обхода. Он живёт в пути нажатия клавиши, а не в опросе: 20 тысяч узлов
-/// — это десятки миллисекунд на машине, где в `/tmp` идёт сборка, и это предел
-/// терпения, а не точности. Срез обязан быть назван (`truncated`/`floor`), иначе
-/// сумма на экране врёт в худшую сторону.
+/// Предел обхода. Он живёт в пути нажатия клавиши, а не в опросе: даже двести
+/// тысяч узлов — это доли секунды на машине, где в `/tmp` идёт сборка, и это предел
+/// терпения, а не точности; сами пределы задают флаги `--du-budget`, `--du-depth`
+/// и `--du-per-dir`. Срез обязан быть назван (`truncated`/`floor`), иначе сумма на
+/// экране врёт в худшую сторону.
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
     pub nodes: usize,
@@ -195,7 +196,7 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            nodes: 20_000,
+            nodes: 200_000,
             depth: 12,
             per_dir: 2000,
         }
@@ -564,8 +565,16 @@ fn unlink(path: &Path, shown: &str, out: &mut Deletion) {
 }
 
 /// Удаляет узел tmpfs. `want` — идентичность из замера: если узел под курсором
-/// заменили, удалять нельзя даже по «правильному» пути.
-pub fn remove(at: Place, inner: &str, want: Option<Stable>, target: Target) -> Deletion {
+/// заменили, удалять нельзя даже по «правильному» пути. `budget` — тот же предел
+/// обхода, что и у браузера: иначе экран покажет дерево побольше, а удаление
+/// откажется словами «дерево больше бюджета обхода».
+pub fn remove(
+    at: Place,
+    inner: &str,
+    want: Option<Stable>,
+    target: Target,
+    budget: &Budget,
+) -> Deletion {
     log::debug!("[du::remove] at={at:?} inner={inner:?} want={want:?} target={target:?}");
     let mut out = Deletion::default();
     if !is_inner_path(inner) {
@@ -684,9 +693,8 @@ pub fn remove(at: Place, inner: &str, want: Option<Stable>, target: Target) -> D
         ));
         return out;
     }
-    let budget = Budget::default();
     let mut w = Walk {
-        budget: &budget,
+        budget,
         visited: 0,
         truncated: false,
         denied: 0,
@@ -699,7 +707,7 @@ pub fn remove(at: Place, inner: &str, want: Option<Stable>, target: Target) -> D
         shown,
         meta.dev(),
         1,
-        &budget,
+        budget,
         &mut w,
         &mut files,
         &mut dirs,
@@ -819,10 +827,17 @@ pub struct Browser {
 
 impl Browser {
     pub fn new(at: Place) -> Self {
+        Self::with_budget(at, Budget::default())
+    }
+
+    /// Тот же браузер с заданным пределом обхода (`--du-budget` и родня). Браузер
+    /// и удаление обязаны ходить в один бюджет — иначе экран покажет дерево, а `c`
+    /// откажется его удалять.
+    pub fn with_budget(at: Place, budget: Budget) -> Self {
         let (roots, roots_err) = volatile_roots(at);
         Self {
             at,
-            budget: Budget::default(),
+            budget,
             roots,
             roots_err,
             fs: None,
@@ -1056,12 +1071,24 @@ mod tests {
 
     #[test]
     fn test_remove_refuses_mountpoint_and_disk() {
-        let d = remove(Place::Ours, "/dev/shm", None, Target::Tree);
+        let d = remove(
+            Place::Ours,
+            "/dev/shm",
+            None,
+            Target::Tree,
+            &Budget::default(),
+        );
         let err = d.err.expect("точку монтирования удалять нельзя");
         assert!(err.contains("точка монтирования"), "отказ не назван: {err}");
         assert_eq!(d.files, 0, "отказ обязан ничего не удалить");
 
-        let d = remove(Place::Ours, "/proc/self", None, Target::File);
+        let d = remove(
+            Place::Ours,
+            "/proc/self",
+            None,
+            Target::File,
+            &Budget::default(),
+        );
         let err = d.err.expect("с диска не удаляем");
         assert!(err.contains("не tmpfs"), "отказ не назван: {err}");
     }
@@ -1071,13 +1098,25 @@ mod tests {
         let root = sandbox("file");
         file(&root.join("sub/keep.bin"), 24);
         let dir_inner = inner(&root.join("sub"));
-        let d = remove(Place::Ours, &dir_inner, None, Target::File);
+        let d = remove(
+            Place::Ours,
+            &dir_inner,
+            None,
+            Target::File,
+            &Budget::default(),
+        );
         let err = d.err.expect("каталог через unlink — отказ");
         assert!(err.contains("каталог"), "отказ не назван: {err}");
 
         let file_inner = inner(&root.join("sub/keep.bin"));
         let before = super::super::inside::statvfs_kb(&inner(&root)).unwrap().0;
-        let d = remove(Place::Ours, &file_inner, None, Target::File);
+        let d = remove(
+            Place::Ours,
+            &file_inner,
+            None,
+            Target::File,
+            &Budget::default(),
+        );
         assert!(!d.refused(), "удаление отказало: {:?}", d.err);
         assert_eq!(d.files, 1);
         assert!(
@@ -1098,7 +1137,7 @@ mod tests {
         file(&root.join("a/deep/two.bin"), 12);
         file(&root.join("a/other.bin"), 12);
         let target = inner(&root.join("a"));
-        let d = remove(Place::Ours, &target, None, Target::Tree);
+        let d = remove(Place::Ours, &target, None, Target::Tree, &Budget::default());
         assert!(!d.refused(), "удаление отказало: {:?}", d.err);
         assert_eq!(d.files, 3, "удалено файлов: {}", d.files);
         assert_eq!(d.dirs, 2, "удалено каталогов: {}", d.dirs);
@@ -1131,7 +1170,13 @@ mod tests {
         fs::remove_dir_all(root.join("victim")).unwrap();
         fs::create_dir_all(root.join("victim")).unwrap();
         file(&root.join("victim/new.bin"), 8);
-        let d = remove(Place::Ours, &target, Some(want), Target::Tree);
+        let d = remove(
+            Place::Ours,
+            &target,
+            Some(want),
+            Target::Tree,
+            &Budget::default(),
+        );
         let err = d.err.expect("устаревший курсор обязан быть отказом");
         assert!(err.contains("заменили"), "отказ не назван: {err}");
         assert!(root.join("victim/new.bin").exists(), "отказ что-то удалил");

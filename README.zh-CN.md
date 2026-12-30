@@ -4,7 +4,7 @@
 
 **用 Rust 编写的 Linux 内存全量记账:收支是对得上的,不是「应该对得上」。**
 
-状态:可用。19 396 行 Rust,275 个测试,TUI 六个平面,JSON 给脚本,动作需确认,
+状态:可用。19 826 行 Rust,276 个测试,TUI 六个平面,JSON 给脚本,动作需确认,
 三种界面语言。
 
 ## 安装
@@ -94,6 +94,9 @@ zswap、hugepages、Zspages/zram)、PSI、namespaces。结果是一行:
 - 鼠标: 默认启用, 不执行动作 — 只选择、翻页、右键菜单。`--no-mouse` 留给终端
 - `--refresh 秒` (默认 10, `manual` — 仅 `r` 刷新)
 - `--journal 文件` — JSONL 动作日志
+- tmpfs 树遍历上限 (仅 TUI): `--du-budget 节点数` — 总共绕多少节点 (默认 200000),
+  `--du-depth 深度` — 最多深入几层 (12), `--du-per-dir 每目录条目` — 单个目录列出
+  多少条后截断 (2000)。删除走浏览同一预算
 - tmpfs 树 (类 ncdu): `Enter` 进入目录, `c` → `y` 删除, `Backspace` / `h` 返回
 - 能力靠试探而非 `euid`: `process_madvise`、`cgroup.kill`、`memory.high` 等
   实际尝试确认
@@ -122,7 +125,7 @@ zswap、hugepages、Zspages/zram)、PSI、namespaces。结果是一行:
 ## 测试
 
 ```sh
-nix develop --command cargo test    # 275 测试, 无需 root 和网络
+nix develop --command cargo test    # 276 测试, 无需 root 和网络
 cargo clippy --all-targets -D warnings
 cargo fmt --check
 ```
